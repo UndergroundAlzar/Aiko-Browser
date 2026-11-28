@@ -400,10 +400,13 @@ final class DownloadPanel {
         } else if (selected >= segments.size()) {
             selected = -1;
         }
-        long total = job != null && job.finished && job.record.size >= 0 ? job.record.size : d == null ? -1 : d.total;
-        long bytes = job != null && job.finished && total >= 0 ? total : d == null ? 0 : d.downloaded();
+        DownloadRecord record = job == null ? null : job.record;
+        boolean waitingToSave = record != null && (record.phase == DownloadRecord.STAGED || record.phase == DownloadRecord.PUBLISHING);
+        boolean bodyComplete = waitingToSave || record != null && record.phase == DownloadRecord.COMPLETE;
+        long total = bodyComplete ? record.size : d == null ? -1 : d.total;
+        long bytes = bodyComplete ? total : d == null ? 0 : d.downloaded();
         boolean sampled = false;
-        if (job != lastJob || bytes < lastBytes || d == null || !job.busy || job.saving) {
+        if (job != lastJob || bytes < lastBytes || d == null || !job.busy || bodyComplete || job.saving) {
             speed = 0;
             lastBytes = bytes;
             lastTime = SystemClock.elapsedRealtime();
@@ -420,11 +423,12 @@ final class DownloadPanel {
             }
         }
 
-        boolean yielding = d != null && job != null && job.busy && !job.saving && DownloadService.PACER.yielding();
+        boolean activeTransfer = job != null && job.busy && !bodyComplete && !job.saving;
+        boolean yielding = d != null && activeTransfer && DownloadService.PACER.yielding();
         boolean browserFirst = DownloadService.PACER.browserFirst();
         setText(file, job == null ? "还没有下载任务" : job.name);
         setText(status, job == null ? "点新建，输入文件链接开始最高 128 路并行下载" : job.state
-                + (d == null || !job.busy || job.saving ? "" : yielding ? " · 网页优先" : " · " + d.mode));
+                + (d == null || !activeTransfer ? "" : yielding ? " · 网页优先" : " · " + d.mode));
         if (job != null && job.finished) {
             if (!lastFinishedTint) {
                 status.setTextColor(AikoTheme.EMERALD);
@@ -457,8 +461,7 @@ final class DownloadPanel {
         setText(metric, job == null ? "" : size(bytes) + (total > 0 ? " / " + size(total) : "") + percent);
         setText(rate, speed > 0 ? size((long) speed) + "/s" : "");
         setText(remaining, time);
-        boolean activeTransfer = job != null && job.busy && !job.saving;
-        setVisibility(metricsRow, job == null || !job.busy ? View.GONE : View.VISIBLE);
+        setVisibility(metricsRow, activeTransfer ? View.VISIBLE : View.GONE);
         setVisibility(telemetryRow, activeTransfer ? View.VISIBLE : View.GONE);
 
         int activeLanes = d == null ? 0 : d.activeLanes();
@@ -469,12 +472,12 @@ final class DownloadPanel {
             sparkline.setYielding(yielding);
         }
 
-        boolean indeterminate = job != null && job.busy && total <= 0;
+        boolean indeterminate = activeTransfer && total <= 0;
         if (indeterminate != lastIndeterminate) {
             overall.setIndeterminate(indeterminate);
             lastIndeterminate = indeterminate;
         }
-        int progress = total > 0 ? (int) Math.min(1000, 1000.0 * bytes / total) : 0;
+        int progress = bodyComplete ? 1000 : total > 0 ? (int) Math.min(1000, 1000.0 * bytes / total) : 0;
         if (progress != lastProgress) {
             overall.setProgress(progress);
             lastProgress = progress;
@@ -487,7 +490,7 @@ final class DownloadPanel {
                     + " 路活动 · 上限 " + job.lanes + " 路");
             map.segments = segments;
             map.total = total;
-            map.finished = job.finished;
+            map.finished = bodyComplete;
             map.invalidate();
             adapter.segments = segments;
             if (lanes.getVisibility() == View.VISIBLE) adapter.notifyDataSetChanged();
@@ -498,7 +501,7 @@ final class DownloadPanel {
         boolean canPause = job != null && !job.finished && !job.cancelled && !job.saving
                 && !"正在暂停".equals(job.state);
         setInteractive(pause, canPause);
-        setText(pause, job == null || job.busy ? "暂停" : "继续");
+        setText(pause, job == null || job.busy ? "暂停" : waitingToSave ? "继续保存" : "继续");
         boolean canCancel = job != null && !job.finished && !job.cancelled && !job.saving;
         setInteractive(cancel, canCancel);
         setText(finish, job != null && job.finished ? "打开文件" : "关闭");

@@ -20,6 +20,13 @@ final class DownloadQueue {
         final DownloadRecord record;
         Entry(String id, DownloadRecord record) { this.id = id; this.record = record; }
         File part(File folder) { return new File(folder, id + ".part"); }
+
+        void requireBody(File folder, long verifiedSize) throws IOException {
+            File body = part(folder);
+            if (verifiedSize < 0 || !body.isFile() || body.length() != verifiedSize) {
+                throw new IOException("待保存文件不完整");
+            }
+        }
     }
 
     DownloadQueue(File folder) throws IOException {
@@ -136,20 +143,39 @@ final class DownloadQueue {
         return new ArrayList<>(pending.subList(1, pending.size()));
     }
 
+    // Call only after the transfer has validated receipt and synced the entire body to disk.
+    void staged(String id, long verifiedSize) throws IOException {
+        List<Entry> next = copyAfterHead(id);
+        Entry head = head();
+        if (head.record.phase != DownloadRecord.TRANSFERRING) throw new IOException("下载状态已变更");
+        head.requireBody(folder, verifiedSize);
+        next.add(0, new Entry(id, head.record.publication(DownloadRecord.STAGED, "", verifiedSize)));
+        commit(next, history, running);
+    }
+
     void publishing(String id, String uri, long size) throws IOException {
         List<Entry> next = copyAfterHead(id);
+        DownloadRecord record = head().record;
+        if ((record.phase != DownloadRecord.STAGED && record.phase != DownloadRecord.PUBLISHING)
+                || record.size != size || uri == null || !uri.startsWith("content://media/")) {
+            throw new IOException("缺少完整的待发布文件");
+        }
         next.add(0, new Entry(id, head().record.publication(DownloadRecord.PUBLISHING, uri, size)));
         commit(next, history, running);
     }
 
     void complete(String id) throws IOException {
+        complete(id, running);
+    }
+
+    void complete(String id, boolean advance) throws IOException {
         List<Entry> next = copyAfterHead(id);
         DownloadRecord record = head().record;
         if (record.phase != DownloadRecord.PUBLISHING) throw new IOException("缺少发布记录");
         List<Entry> done = new ArrayList<>();
         done.add(new Entry(id, record.publication(DownloadRecord.COMPLETE, record.output, record.size)));
         done.addAll(history.subList(0, Math.min(history.size(), MAX_HISTORY - 1)));
-        commit(next, done, running && !next.isEmpty());
+        commit(next, done, advance && !next.isEmpty());
     }
 
     void cancelHead(String id) throws IOException {

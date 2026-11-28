@@ -234,7 +234,12 @@ final class RangeDownload {
                 IOException error = failure.get();
                 if (!(error instanceof Changed)) save(channel);
                 if (error != null) throw error;
-                control.check();
+                // A stop after the last validated byte should pause publication, not discard receipt.
+                // A preallocated .part alone proves nothing: every lane must have reached its end.
+                if (downloaded() != total) {
+                    control.check();
+                    throw new EOFException("文件分段接收不完整");
+                }
             } finally {
                 workers.shutdownNow();
             }
@@ -350,7 +355,11 @@ final class RangeDownload {
                         int limit = s.end < 0L ? free : (int) Math.min(free, s.end - (s.next + buffered));
                         if (limit <= 0) break;
                         int n = input.read(bytes, buffered, limit);
-                        if (n < 0) break;
+                        if (n < 0) {
+                            // A local disconnect can look like EOF on an unframed stream.
+                            if (s.end < 0) control.check();
+                            break;
+                        }
                         buffered += n;
                         long now = System.nanoTime();
                         boolean segmentDone = s.end >= 0L && s.next + buffered >= s.end;

@@ -128,7 +128,8 @@ public final class DownloadService extends Service {
             if (entry.record.phase != DownloadRecord.COMPLETE) {
                 job.transfer = new RangeDownload(job.url, job.part, job.lanes, job.userAgent, null);
                 job.transfer.showSavedProgress();
-                job.state = job.transfer.resumable ? "已暂停 · 可续传" : "等待继续";
+                job.state = entry.record.phase != DownloadRecord.TRANSFERRING ? "已下载 · 等待保存"
+                        : job.transfer.resumable ? "已暂停 · 可续传" : "等待继续";
             }
         }
         job.record = entry.record;
@@ -317,8 +318,8 @@ public final class DownloadService extends Service {
                 discardJob(this, job);
             } else if (job.output != null) {
                 // Keep the persisted publishing URI until the cursor advances atomically with history.
-                job.transfer.discard();
                 queue.complete(job.id);
+                discardPart(new DownloadQueue.Entry(job.id, job.record), queue.folder);
             } else {
                 queue.setRunning(false);
                 job.state = job.pauseRequested || error == null ? "已暂停" : errorMessage("下载失败", error);
@@ -363,7 +364,7 @@ public final class DownloadService extends Service {
     }
 
     private void perform(Job job) throws Exception {
-        if (job.record.phase == DownloadRecord.PUBLISHING) {
+        if (job.record.phase != DownloadRecord.TRANSFERRING) {
             if (beginSaving(job)) job.output = publish(job);
             return;
         }
@@ -378,7 +379,16 @@ public final class DownloadService extends Service {
         job.transfer = transfer;
         if (job.pauseRequested) return;
         job.state = "下载中";
-        if (transfer.transfer() && beginSaving(job)) job.output = publish(job);
+        if (!transfer.transfer()) return;
+        long verifiedSize = transfer.total;
+        if (verifiedSize < 0 || transfer.downloaded() != verifiedSize) throw new IOException("接收文件不完整");
+        // Record verified EOF even when a pause arrived between the last write and this barrier.
+        metadata(() -> {
+            queue.staged(job.id, verifiedSize);
+            job.record = queue.head().record;
+            return null;
+        });
+        if (beginSaving(job)) job.output = publish(job);
     }
 
     private static boolean beginSaving(Job job) throws Exception {
@@ -397,11 +407,9 @@ public final class DownloadService extends Service {
             uri = Uri.parse(job.record.output);
             int state = publicationState(resolver, uri);
             if (state == 0) return uri;
-            if (!job.part.isFile() || job.part.length() != job.record.size) {
-                throw new IOException("待保存文件不完整，请取消后重新下载");
-            }
             if (state == -1) uri = null; // Confirmed absent. Query failures must never create another row.
         }
+        new DownloadQueue.Entry(job.id, job.record).requireBody(job.part.getParentFile(), job.record.size);
         if (uri == null) {
             ContentValues values = new ContentValues();
             values.put(MediaStore.MediaColumns.DISPLAY_NAME, job.name);
@@ -411,12 +419,12 @@ public final class DownloadService extends Service {
             if (inserted == null) throw new IOException("无法写入下载目录");
             try {
                 metadata(() -> {
-                    queue.publishing(job.id, inserted.toString(), job.part.length());
+                    queue.publishing(job.id, inserted.toString(), job.record.size);
                     job.record = queue.head().record;
                     return null;
                 });
             } catch (Exception error) {
-                resolver.delete(inserted, null, null);
+                deletePending(resolver, inserted);
                 throw error;
             }
             uri = inserted;
@@ -486,38 +494,44 @@ public final class DownloadService extends Service {
                 ? resolver.query(uri, columns, pending, null)
                 : resolver.query(MediaStore.setIncludePending(uri), columns, null, null, null)) {
             if (cursor == null) throw new IOException("无法确认下载文件状态");
-            return cursor.moveToFirst() ? cursor.getInt(0) : -1;
+            if (!cursor.moveToFirst()) return -1;
+            int state = cursor.getInt(0);
+            if (cursor.isNull(0) || (state != 0 && state != 1)) throw new IOException("下载文件状态未知");
+            return state;
         } catch (RuntimeException e) {
             throw new IOException("无法确认下载文件状态", e);
         }
     }
 
+    private static void deletePending(ContentResolver resolver, Uri uri) {
+        try {
+            // Only unlink an unpublished row, including if visibility changed since the query.
+            resolver.delete(uri, MediaStore.MediaColumns.IS_PENDING + " = ?", new String[]{"1"});
+        } catch (RuntimeException ignored) {
+            // Orphaned pending rows are eligible for MediaStore expiry.
+        }
+    }
+
     private static void discardJob(Context context, Job job) throws IOException {
+        DownloadQueue.Entry entry = new DownloadQueue.Entry(job.id, job.record);
+        Uri pending = null;
+        boolean published = false;
         if (job.record.phase == DownloadRecord.PUBLISHING) {
             Uri output = Uri.parse(job.record.output);
-            ContentResolver resolver = context.getContentResolver();
-            try {
-                int state = publicationState(resolver, output);
-                if (state == 0) {
-                    // This explicit cancellation requests advancement, even when the queue was paused.
-                    queue.setRunning(true);
-                    queue.complete(job.id);
-                    discardPart(new DownloadQueue.Entry(job.id, job.record), queue.folder);
-                    return;
-                }
-                if (state == 1 && resolver.delete(output, null, null) != 1) throw new IOException("无法清理待发布文件");
-            } catch (RuntimeException error) {
-                throw new IOException("无法清理下载文件", error);
-            }
+            int state = publicationState(context.getContentResolver(), output);
+            published = state == 0;
+            if (state == 1) pending = output;
         }
-        if (job.transfer != null) job.transfer.discard();
-        queue.cancelHead(job.id);
+        if (published) queue.complete(job.id, true);
+        else queue.cancelHead(job.id);
+        if (pending != null) deletePending(context.getContentResolver(), pending);
+        discardPart(entry, queue.folder);
     }
 
     private static void discardPart(DownloadQueue.Entry entry, File folder) {
         DownloadRecord r = entry.record;
         try { new RangeDownload(r.url, entry.part(folder), r.lanes, r.userAgent, null).discard(); }
-        catch (IOException ignored) { }
+        catch (IOException | RuntimeException ignored) { }
     }
 
     private synchronized Notification notification(Job job) {

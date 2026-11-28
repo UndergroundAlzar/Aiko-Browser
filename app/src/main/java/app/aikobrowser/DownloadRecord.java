@@ -8,7 +8,8 @@ import java.nio.file.StandardCopyOption;
 /** The private, durable record for a file download. No authentication headers are saved. */
 final class DownloadRecord {
     private static final int FORMAT = 1;
-    static final int TRANSFERRING = 0, PUBLISHING = 1, COMPLETE = 2;
+    // 0..2 are already on disk in both current.job and queue.bin.
+    static final int TRANSFERRING = 0, PUBLISHING = 1, COMPLETE = 2, STAGED = 3;
     final URL url;
     final String name, userAgent, output;
     final int lanes, phase;
@@ -62,8 +63,15 @@ final class DownloadRecord {
         int lanes = data.readInt(), phase = data.readInt();
         String output = data.readUTF();
         long size = data.readLong();
-        if (lanes < 1 || lanes > RangeDownload.MAX_LANES || phase < TRANSFERRING || phase > COMPLETE
-                || (phase != TRANSFERRING && (size < 0 || !output.startsWith("content://media/")))) throw new IOException("下载任务数据无效");
+        boolean valid;
+        switch (phase) {
+            case TRANSFERRING: valid = size == -1 && output.isEmpty(); break;
+            case STAGED: valid = size >= 0 && output.isEmpty(); break;
+            case PUBLISHING:
+            case COMPLETE: valid = size >= 0 && output.startsWith("content://media/"); break;
+            default: valid = false;
+        }
+        if (!valid || lanes < 1 || lanes > RangeDownload.MAX_LANES) throw new IOException("下载任务数据无效");
         return new DownloadRecord(url, name, userAgent, lanes, phase, output, size);
     }
 
