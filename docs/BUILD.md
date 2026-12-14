@@ -52,3 +52,17 @@ pwsh -NoProfile -File ./testing/run_benchmarks.ps1 -IncludeChromiumSmoke
 | `userscript_chromium_smoke.mjs` | 严格 CSP 页面中的脚本执行，随 `-IncludeChromiumSmoke` 启用。 |
 
 单独复查网页行为可运行 `node ./testing/babel_dom_check.mjs`。JVM 和桌面 Chromium 覆盖主机端逻辑，手机刷新率、启动耗时、ADPF 采样和 Android 系统 WebView 的具体表现需在对应设备上测量。
+
+## Android WebView 加载和滚动复测
+
+在专用模拟器 `AikoQA`（ADB 服务端口 5038，`emulator-5568`，540×1080，240 dpi）上安装待测 APK，保持屏幕解锁，使用标准底栏并开启自动隐栏。在仓库根目录运行。若 `adb` 不在 PATH 中，可通过 `--adb` 指定路径。脚本会强停并重新启动应用，每次启动打开新的测试标签。每组开始前预留 `runs + 1` 个标签位置，达到 64 个上限时外链无法打开。每轮使用独立路径以检测误加载的旧页。
+
+```powershell
+python -B testing/webview_bench.py --runs 7 | Tee-Object build/emulator.log
+python -B testing/webview_bench.py --reverse --wait-ms 1500 --runs 7 | Tee-Object build/forward.log
+python -B testing/webview_bench.py --reverse --wait-ms 1500 --runs 7 --scenario reverse --screenshots build/reverse | Tee-Object build/reverse.log
+```
+
+第一条保留 `10.0.2.2:18769` 和每页 load 后等待 500 ms 的原始基线。第二条使用 `adb reverse` 和 `127.0.0.1:18769`，每页等待 1500 ms。脚本复用相同映射，只清理自己创建的映射。比较版本时固定通道、等待、模拟器和 WebView 版本，按 A、B、B、A 顺序分别安装同签名 APK 并保存不同文件名的日志。若图片不全或计时缺失，该轮无效，检查通道后重跑。每次调用的第 0 轮为预热，后续各轮 JSON 包含通道、等待和测量值，末尾为不含预热的统计。
+
+第三条在四次上划采样结束后等待 1 秒，单独重置 `gfxinfo` 并向下滑动一次。`reverse_` 开头的指标仅覆盖反滑，不能和四次上划的帧数相加。按轮检查 `before`（深页底栏已隐藏）、`after`（底栏与回顶出现，正文仍可见）、`settled`（回顶消失，站点图标恢复）三张截图。另在主页与翻译按钮同时开启时检查标准栏、胶囊栏的地址输入、刷新和回顶，以及独立 PWA 隐栏和展开状态。`slow_draw`、`slow_ui`、`missed_vsync` 是可重叠的系统计数，不能相加或单独用来判断卡顿根因。

@@ -33,7 +33,7 @@ article{border-bottom:1px solid #ccc}h2{font-size:21px}</style>
 const article = location.pathname.endsWith('/article');
 const report = data => fetch(location.pathname, {method: 'POST', body: JSON.stringify(data)});
 addEventListener('load', async () => {
-    await new Promise(resolve => setTimeout(resolve, 500));
+    await new Promise(resolve => setTimeout(resolve, WAIT_MS));
     const paint = performance.getEntriesByName('first-contentful-paint')[0];
     const navigation = performance.getEntriesByType('navigation')[0];
     const loaded = Array.from(document.images).filter(image => image.naturalWidth).length;
@@ -68,7 +68,7 @@ class Journal(BaseHTTPRequestHandler):
         if path[1:] in IMAGES:
             content, mime = IMAGES[path[1:]], 'image/webp'
         elif re.fullmatch(r'/\d+/(index|article)', path):
-            content, mime = PAGE.encode(), 'text/html; charset=utf-8'
+            content, mime = self.server.page, 'text/html; charset=utf-8'
         else:
             self.send_error(404)
             return
@@ -96,19 +96,34 @@ def number(output, field):
     return int(match[1])
 
 
-def measure(shell, reports, run):
-    prefix = f'/{run}/'
+def frame_metrics(graphics):
+    frames = number(graphics, 'Total frames rendered')
+    janky = number(graphics, 'Janky frames')
+    if not frames:
+        raise ValueError('No frames rendered during scroll')
+    metrics = {'frames': frames, 'janky': janky, 'jank_pct': round(100 * janky / frames, 2),
+               'frame_p95_ms': number(graphics, '95th percentile')}
+    for key, field in (('slow_ui', 'Number Slow UI thread'), ('slow_draw', 'Number Slow issue draw commands'),
+                       ('missed_vsync', 'Number Missed Vsync')):
+        if field in graphics:
+            metrics[key] = number(graphics, field)
+    return metrics
+
+
+def measure(shell, reports, run, origin, wait_ms):
+    prefix = f'/{time.time_ns()}/'
 
     def receive(page):
-        path, data = reports.get(timeout=15)
+        path, data = reports.get(timeout=15 + wait_ms / 1000)
         if path != prefix + page:
-            raise ValueError(f'Unexpected report from {path}, expected {prefix}{page}')
+            raise ValueError(f'Run {run}: unexpected report from {path}, expected {prefix}{page}. '
+                             'Check the 64-tab limit on AikoQA before retrying.')
         return data
 
     shell('am', 'force-stop', PACKAGE)
     time.sleep(0.7)
     launch = shell('am', 'start', '-W', '-n', PACKAGE + '/.MainActivity',
-                   '-a', 'android.intent.action.VIEW', '-d', f'http://10.0.2.2:{PORT}{prefix}index')
+                   '-a', 'android.intent.action.VIEW', '-d', f'{origin}{prefix}index')
     result = {'activity_ms': number(launch, 'TotalTime')}
     for page in ('index', 'article'):
         timing = receive(page)
@@ -128,42 +143,85 @@ def measure(shell, reports, run):
     if gesture['top'] <= 0 or gesture['scroll'] < 0:
         raise ValueError(f'Invalid scroll: {gesture}')
     result['touch_scroll_ms'] = round(gesture['scroll'], 2)
-    result['frames'] = number(graphics, 'Total frames rendered')
-    result['janky'] = number(graphics, 'Janky frames')
-    result['jank_pct'] = round(100 * result['janky'] / result['frames'], 2)
-    result['frame_p95_ms'] = number(graphics, '95th percentile')
+    result.update(frame_metrics(graphics))
     return result
+
+
+def measure_reverse(shell, adb, run, screenshots):
+    def capture(phase):
+        png = subprocess.check_output([*adb, 'exec-out', 'screencap', '-p'], timeout=30)
+        (screenshots / f'{run}-{phase}.png').write_bytes(png)
+
+    time.sleep(1)
+    if screenshots:
+        capture('before')
+    shell('dumpsys', 'gfxinfo', PACKAGE, 'reset')
+    shell('input', 'swipe', '270', '250', '270', '850', '180')
+    time.sleep(0.45)
+    metrics = frame_metrics(shell('dumpsys', 'gfxinfo', PACKAGE))
+    if screenshots:
+        capture('after')
+        time.sleep(3)
+        capture('settled')
+    return {f'reverse_{key}': value for key, value in metrics.items()}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--adb', default='adb')
     parser.add_argument('--runs', type=int, default=7)
+    parser.add_argument('--reverse', action='store_true', help='Use adb reverse to reach 127.0.0.1:18769')
+    parser.add_argument('--wait-ms', type=int, default=500, help='Delay after each page load (default 500 ms)')
+    parser.add_argument('--scenario', choices=('forward', 'reverse'), default='forward',
+                        help='Optionally measure a separate reverse swipe after the four forward swipes')
+    parser.add_argument('--screenshots', type=Path, help='Save before, after and settled reverse swipe screenshots')
     args = parser.parse_args()
     if args.runs < 1:
         parser.error('Provide a positive run count')
+    if args.wait_ms < 0:
+        parser.error('Provide a non-negative wait time')
+    if args.screenshots and args.scenario != 'reverse':
+        parser.error('--screenshots requires --scenario reverse')
+
+    adb = [args.adb, '-P', '5038', '-s', 'emulator-5568']
 
     def shell(*command):
-        return subprocess.check_output(
-            [args.adb, '-P', '5038', '-s', 'emulator-5568', 'shell', *command],
-            text=True, encoding='utf-8', timeout=30)
+        return subprocess.check_output([*adb, 'shell', *command], text=True, encoding='utf-8', timeout=30)
 
     if shell('getprop', 'ro.boot.qemu.avd_name').strip() != 'AikoQA':
         raise RuntimeError('Expected isolated AikoQA on emulator-5568, port 5038')
     if '540x1080' not in shell('wm', 'size'):
         raise RuntimeError('Expected a 540x1080 display for the swipe coordinates')
+    if args.screenshots:
+        args.screenshots.mkdir(parents=True, exist_ok=True)
+    host = '127.0.0.1' if args.reverse else '10.0.2.2'
+    origin = f'http://{host}:{PORT}'
+    settings = {'channel': 'adb-reverse' if args.reverse else 'emulator', 'origin': origin,
+                'wait_ms': args.wait_ms, 'scenario': args.scenario}
+    endpoint = f'tcp:{PORT}'
+    created = False
     with ThreadingHTTPServer(('127.0.0.1', PORT), Journal) as server:
+        server.page = PAGE.replace('WAIT_MS', str(args.wait_ms)).encode()
         server.reports = Queue()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
+            if args.reverse:
+                mappings = subprocess.check_output([*adb, 'reverse', '--list'], text=True, timeout=30)
+                if not any(line.split()[-2:] == [endpoint, endpoint] for line in mappings.splitlines()):
+                    subprocess.check_output([*adb, 'reverse', '--no-rebind', endpoint, endpoint], timeout=30)
+                    created = True
             samples = []
             for run in range(args.runs + 1):
-                result = measure(shell, server.reports, run)
-                print(json.dumps({'run': run, **result}), flush=True)
+                result = measure(shell, server.reports, run, origin, args.wait_ms)
+                if args.scenario == 'reverse':
+                    result.update(measure_reverse(shell, adb, run, args.screenshots))
+                print(json.dumps({'run': run, **settings, **result}), flush=True)
                 if run:
                     samples.append(result)
         finally:
             server.shutdown()
+            if created:
+                subprocess.check_call([*adb, 'reverse', '--remove', endpoint], timeout=30)
     for key in samples[0]:
         values = [sample[key] for sample in samples]
         print(f'{key} median={statistics.median(values)} min={min(values)} max={max(values)}')

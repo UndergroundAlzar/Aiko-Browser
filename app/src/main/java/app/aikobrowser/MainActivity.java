@@ -190,6 +190,7 @@ public final class MainActivity extends Activity {
     // Chrome view hierarchy
     private FrameLayout root, viewport, page;
     private FrameLayout scrollTopPill;
+    private FrameLayout siteSlot;
     private boolean scrollTopShown;
     private BrowserIcon scrollTopIcon;
     private View omniboxScrim;
@@ -888,7 +889,18 @@ public final class MainActivity extends Activity {
         deckDivider.setBackgroundColor(AikoTheme.DIVIDER);
         deckStack.addView(deckDivider, new LinearLayout.LayoutParams(-1, hairlinePx));
 
-        controls = new LinearLayout(this);
+        controls = new LinearLayout(this) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                int available = MeasureSpec.getSize(widthSpec) - getPaddingLeft() - getPaddingRight();
+                boolean compact = available < dp(348) && homeButton.getVisibility() == VISIBLE
+                        && babelButton.getVisibility() == VISIBLE;
+                int width = dp(compact ? 36 : 44);
+                backButton.getLayoutParams().width = width;
+                tabButton.getLayoutParams().width = width;
+                menuButton.getLayoutParams().width = width;
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
         controls.setGravity(Gravity.CENTER_VERTICAL);
         controls.setPadding(dp(6), dp(6), dp(6), dp(6));
         deckStack.addView(controls, new LinearLayout.LayoutParams(-1, dp(56)));
@@ -932,7 +944,9 @@ public final class MainActivity extends Activity {
             else showSiteControls();
         });
         AikoTheme.attachPressFeedback(siteButton, 0.92f);
-        addressRow.addView(siteButton, new LinearLayout.LayoutParams(dp(38), -1));
+        siteSlot = new FrameLayout(this);
+        siteSlot.addView(siteButton, new FrameLayout.LayoutParams(-1, -1));
+        addressRow.addView(siteSlot, new LinearLayout.LayoutParams(dp(38), -1));
 
         address = input("搜索或输入网址");
         address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
@@ -1052,7 +1066,7 @@ public final class MainActivity extends Activity {
             omniboxDismissButton.setVisibility(editing ? View.VISIBLE : View.GONE);
             tabButton.setVisibility(vis);
             menuButton.setVisibility(vis);
-            siteButton.setVisibility(vis);
+            siteSlot.setVisibility(vis);
             actionButton.setVisibility(editing ? View.GONE : View.VISIBLE);
             if (addressQrButton != null) addressQrButton.setVisibility(editing ? View.VISIBLE : View.GONE);
             goButton.setVisibility(editing ? View.VISIBLE : View.GONE);
@@ -1208,7 +1222,7 @@ public final class MainActivity extends Activity {
                 (AikoTheme.SURFACE & 0x00FFFFFF) | 0xE8000000, AikoTheme.STROKE_ACCENT, density, dp(21)));
         scrollTopPill.setForeground(AikoTheme.ripple(AikoTheme.RIPPLE_ACCENT, dp(21)));
         scrollTopPill.setContentDescription("返回顶部");
-        scrollTopPill.setVisibility(View.GONE);
+        scrollTopPill.setVisibility(View.INVISIBLE);
         scrollTopIcon = new BrowserIcon(this, BrowserIcon.Kind.UP);
         scrollTopIcon.tint(AikoTheme.ACCENT);
         scrollTopPill.addView(scrollTopIcon, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
@@ -1373,8 +1387,10 @@ public final class MainActivity extends Activity {
         }
 
         boolean allowSnapTranslation = stateOverridesAutoHide || gestures == null || !gestures.isBarAnimating();
-        if (allowSnapTranslation && bottomDeck.getTranslationY() != layout.deckTranslationY) {
-            bottomDeck.setTranslationY(layout.deckTranslationY);
+        int deckTranslation = capsuleStyle && layout.deckTranslationY > 0
+                ? deckContentHeight + deckBMargin : layout.deckTranslationY;
+        if (allowSnapTranslation && bottomDeck.getTranslationY() != deckTranslation) {
+            bottomDeck.setTranslationY(deckTranslation);
         }
 
         // 3. Position floating omniboxOverlay cleanly above bottomDeck + IME
@@ -1630,14 +1646,15 @@ public final class MainActivity extends Activity {
             pwaTogglePill.setText(pwaControlsRevealed ? "隐栏" : "Aiko");
         }
         boolean floating = pwaStandaloneMode && !pwaControlsRevealed;
-        ViewGroup parent = floating ? root : addressRow;
+        ViewGroup parent = floating ? root : siteSlot;
         if (scrollTopPill.getParent() != parent) {
             if (scrollTopPill.getParent() != null) ((ViewGroup) scrollTopPill.getParent()).removeView(scrollTopPill);
             if (floating) {
                 root.addView(scrollTopPill, new FrameLayout.LayoutParams(dp(42), dp(42), Gravity.BOTTOM | Gravity.END));
             } else {
-                addressRow.addView(scrollTopPill, addressRow.indexOfChild(actionButton), new LinearLayout.LayoutParams(dp(36), dp(36)));
+                siteSlot.addView(scrollTopPill, new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER));
             }
+            siteButton.setVisibility(!floating && scrollTopShown ? View.INVISIBLE : View.VISIBLE);
         }
         applyInsetsLayout();
     }
@@ -1662,6 +1679,7 @@ public final class MainActivity extends Activity {
             scrollTopPill.setAlpha(0f);
             scrollTopPill.setScaleX(0.86f);
             scrollTopPill.setScaleY(0.86f);
+            if (scrollTopPill.getParent() == siteSlot) siteButton.setVisibility(View.INVISIBLE);
             scrollTopPill.setVisibility(View.VISIBLE);
             scrollTopPill.animate()
                     .alpha(1f).scaleX(1f).scaleY(1f)
@@ -1680,7 +1698,8 @@ public final class MainActivity extends Activity {
                 .alpha(0f).scaleX(0.86f).scaleY(0.86f)
                 .setDuration(110)
                 .withEndAction(() -> {
-                    if (scrollTopPill != null) scrollTopPill.setVisibility(View.GONE);
+                    scrollTopPill.setVisibility(View.INVISIBLE);
+                    siteButton.setVisibility(View.VISIBLE);
                 })
                 .start();
     }

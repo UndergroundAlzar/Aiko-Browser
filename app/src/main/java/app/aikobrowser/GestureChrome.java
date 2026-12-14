@@ -416,8 +416,8 @@ final class GestureChrome {
     void hideBar() {
         if (bottomDeck == null || !autoHideEnabled || cb.isEditingAddress() || cb.isHomeVisible()) return;
         if (bottomDeck.getVisibility() != View.VISIBLE) return;
-        int h = bottomDeck.getHeight();
-        if (h <= 0) return;
+        if (bottomDeck.getHeight() <= 0) return;
+        int hideDistance = bottomDeck.getHeight() + ((FrameLayout.LayoutParams) bottomDeck.getLayoutParams()).bottomMargin;
         if (barHidden && !barAnimating) return;
 
         final int gen = ++barAnimGen;
@@ -434,7 +434,7 @@ final class GestureChrome {
         bottomDeck.animate().setListener(null).cancel();
         bottomDeck.setLayerType(View.LAYER_TYPE_NONE, null);
         bottomDeck.animate()
-                .translationY(h)
+                .translationY(hideDistance)
                 .setDuration(170)
                 .setInterpolator(emphasizedDecel)
                 .withLayer()
