@@ -1,8 +1,8 @@
-# Aiko Browser 0.5.1
+# Aiko Browser 0.5.2
 
 Aiko Browser is a Java browser for Android 10 (API 29) and later. It uses the system WebView and a native Chinese-language interface. It includes bilingual translation, userscripts, site filtering and resumable downloads.
 
-[Download the v0.5.1 APK](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.5.1/Aiko-Browser-0.5.1.apk) · [SHA256SUMS.txt](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.5.1/SHA256SUMS.txt) · [Release notes](https://github.com/UndergroundAlzar/Aiko-Browser/releases/tag/v0.5.1) · [简体中文](../README.md)
+[Download the v0.5.2 APK](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.5.2/Aiko-Browser-0.5.2.apk) · [SHA256SUMS.txt](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.5.2/SHA256SUMS.txt) · [Release notes](https://github.com/UndergroundAlzar/Aiko-Browser/releases/tag/v0.5.2) · [简体中文](../README.md)
 
 ## Features and controls
 
@@ -20,6 +20,6 @@ Aiko Browser is a Java browser for Android 10 (API 29) and later. It uses the sy
 
 Before installation, compare the APK’s SHA-256 with its entry in the release checksum file. Android requires a compatible signing certificate for an in-place update. To build on Windows, use PowerShell 7, JDK 21, Android SDK Platform 36 and Build Tools 36.0.0. With `JAVA_HOME` and `ANDROID_HOME` set, run `pwsh -NoProfile -File ./build.ps1`. The host suite also needs Node.js, a JVM JSON library and Chromium for browser checks. [Build instructions, test paths and verification commands (Chinese)](BUILD.md)
 
-**Historical device result from v0.5.0.** A OnePlus PMS110 recorded a 140 ms cold start with `am start -W` in 185 Hz display mode. No new phone measurement is available for v0.5.1. [v0.5.0 measurements](https://github.com/UndergroundAlzar/Aiko-Browser/blob/v0.5.0/README.md)
+**Historical device result from v0.5.0.** A OnePlus PMS110 recorded a 140 ms cold start with `am start -W` in 185 Hz display mode. The v0.5.2 scrolling tests ran on an Android emulator. [v0.5.0 measurements](https://github.com/UndergroundAlzar/Aiko-Browser/blob/v0.5.0/README.md)
 
 Author Alzar · [Artwork gallery](art/README.md) · [Filter list notices](../app/src/main/assets/filters/NOTICE.txt) · [AndroidX notices](../app/src/main/assets/notices/NOTICE.txt)

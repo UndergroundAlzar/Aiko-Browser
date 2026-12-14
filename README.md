@@ -1,8 +1,8 @@
-# Aiko Browser 0.5.1
+# Aiko Browser 0.5.2
 
 Aiko Browser 是基于 Android 系统 WebView 的 Java 浏览器，支持 Android 10（API 29）及以上版本。原生界面使用中文，集成网页双语翻译、油猴脚本、按站点过滤和分片下载。
 
-[下载 v0.5.1 APK](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.5.1/Aiko-Browser-0.5.1.apk) · [SHA256SUMS.txt](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.5.1/SHA256SUMS.txt) · [发行说明](https://github.com/UndergroundAlzar/Aiko-Browser/releases/tag/v0.5.1) · [English](docs/README.en.md)
+[下载 v0.5.2 APK](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.5.2/Aiko-Browser-0.5.2.apk) · [SHA256SUMS.txt](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.5.2/SHA256SUMS.txt) · [发行说明](https://github.com/UndergroundAlzar/Aiko-Browser/releases/tag/v0.5.2) · [English](docs/README.en.md)
 
 ## 功能与设置
 
@@ -20,6 +20,6 @@ Aiko Browser 是基于 Android 系统 WebView 的 Java 浏览器，支持 Androi
 
 安装前，计算 APK 的 SHA-256，与同一发行版校验清单中的文件名和摘要核对。覆盖升级要求 Android 接受新包的签名。Windows 下可用 PowerShell 7、JDK 21、Android SDK Platform 36 和 Build Tools 36.0.0 从源码构建。[构建、签名与测试指南](docs/BUILD.md)
 
-历史真机数据来自 **v0.5.0**。OnePlus PMS110 在 185 Hz 显示模式下记录过 140 ms 冷启动（`am start -W`）。v0.5.1 暂无新的手机测量值。[v0.5.0 测量记录](https://github.com/UndergroundAlzar/Aiko-Browser/blob/v0.5.0/README.md)
+历史真机数据来自 **v0.5.0**。OnePlus PMS110 在 185 Hz 显示模式下记录过 140 ms 冷启动（`am start -W`）。v0.5.2 的滚动复测使用 Android 模拟器。[v0.5.0 测量记录](https://github.com/UndergroundAlzar/Aiko-Browser/blob/v0.5.0/README.md)
 
 作者 Alzar · [像素画廊](docs/art/README.md) · [过滤规则许可](app/src/main/assets/filters/NOTICE.txt) · [AndroidX 许可](app/src/main/assets/notices/NOTICE.txt)

@@ -1,4 +1,6 @@
-# Aiko Browser 0.5.1 使用指南
+# Aiko Browser 0.5.2 使用指南
+
+长网页的可滚动距离达到两屏时，打开快捷菜单即可看到「页内定位」。拖动滑块并松手，跳到对应百分比的位置。若想取消，向上或向下移出滑块所在区域后再松手。
 
 [中文首页](../README.md) · [English overview](README.en.md) · [构建与验证](BUILD.md) · [像素画廊](art/README.md)
 

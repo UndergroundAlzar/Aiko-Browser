@@ -1,13 +1,13 @@
-# Aiko Browser 0.5.1 构建与验证
+# Aiko Browser 0.5.2 构建与验证
 
 [中文首页](../README.md) · [English overview](README.en.md) · [使用指南](CUSTOMIZATION.md)
 
 ## 校验发行 APK
 
-应用包名为 `app.aikobrowser`，版本为 0.5.1（versionCode 16），最低 Android 10 / API 29，目标 API 36。把同一发行版的 APK 与校验清单下载到同一目录。[v0.5.1 APK](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.5.1/Aiko-Browser-0.5.1.apk) · [SHA256SUMS.txt](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.5.1/SHA256SUMS.txt)
+应用包名为 `app.aikobrowser`，版本为 0.5.2（versionCode 17），最低 Android 10 / API 29，目标 API 36。把同一发行版的 APK 与校验清单下载到同一目录。[v0.5.2 APK](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.5.2/Aiko-Browser-0.5.2.apk) · [SHA256SUMS.txt](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.5.2/SHA256SUMS.txt)
 
 ```powershell
-$apk = 'Aiko-Browser-0.5.1.apk'
+$apk = 'Aiko-Browser-0.5.2.apk'
 Get-FileHash -Algorithm SHA256 -LiteralPath $apk
 Get-Content -LiteralPath ./SHA256SUMS.txt | Select-String -SimpleMatch $apk
 & "$env:ANDROID_HOME/build-tools/36.0.0/apksigner.bat" verify --verbose --print-certs $apk
@@ -23,7 +23,7 @@ Get-Content -LiteralPath ./SHA256SUMS.txt | Select-String -SimpleMatch $apk
 pwsh -NoProfile -File ./build.ps1
 ```
 
-默认产物为 `build/Aiko-Browser-0.5.1.apk`。脚本使用 aapt2、javac、R8、zipalign 和 apksigner，并检查 APK 内资源路径、过滤规则与 Babel 等必需资源。[构建脚本](../build.ps1)
+默认产物为 `build/Aiko-Browser-0.5.2.apk`。脚本使用 aapt2、javac、R8、zipalign 和 apksigner，并检查 APK 内资源路径、过滤规则与 Babel 等必需资源。[构建脚本](../build.ps1)
 
 默认本地签名密钥在 `build/local-preview.p12`。请保留自己的签名密钥，以便覆盖升级本地构建。已有密钥可通过 `-SigningKey`、`-SigningAlias` 及环境变量 `AIKO_KEYSTORE_PASSWORD` 指定。也可用 `-JavaHome`、`-AndroidJar`、`-BuildTools` 或 `-OutputFile` 指定工具及输出位置。
 
