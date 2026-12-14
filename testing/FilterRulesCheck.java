@@ -7,6 +7,16 @@ import java.util.zip.GZIPInputStream;
 
 public final class FilterRulesCheck {
     public static void main(String[] args) throws Exception {
+        for (long estimate : new long[]{0, 32767, 32768, 152000, Long.MAX_VALUE}) {
+            FilterRules.Builder sized = new FilterRules.Builder(estimate);
+            sized.read(new StringReader("||ads.example.com^\n||ads.example.com^\n||disabled.example.net^\n"));
+            sized.read(new StringReader("@@||ads.example.com/allowed.js$script\n||disabled.example.net^$badfilter\n"));
+            FilterRules result = sized.build();
+            check(result.networkCount == 2, "deduplication and badfilter with size hint " + estimate);
+            check(block(result, "site.com", "ads.example.com", "/creative.js", 1), "sized block");
+            check(!block(result, "site.com", "ads.example.com", "/allowed.js", 1), "sized exception");
+            check(!block(result, "site.com", "disabled.example.net", "/a", 0), "sized badfilter");
+        }
         FilterRules.Builder logic = new FilterRules.Builder();
         logic.suffixes(new StringReader("com\ncn\ncom.cn\n*.ck\n!www.ck\n"));
         logic.read(new StringReader(String.join("\n",
@@ -74,7 +84,7 @@ public final class FilterRulesCheck {
                 }
             }
             if (hasAllSeven) {
-                FilterRules.Builder shipped7 = new FilterRules.Builder();
+                FilterRules.Builder shipped7 = new FilterRules.Builder(152000);
                 shipped7.suffixes(gzip(root, "psl"));
                 for (String id : allSeven) shipped7.read(gzip(root, id), id);
                 long t7 = System.nanoTime();

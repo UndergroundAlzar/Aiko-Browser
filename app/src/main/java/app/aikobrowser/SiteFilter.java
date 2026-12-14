@@ -1086,7 +1086,13 @@ public final class SiteFilter {
     }
 
     private FilterRules compile(String customRules, int enabledMask, List<Subscription> activeSubs) throws IOException {
-        FilterRules.Builder builder = new FilterRules.Builder();
+        long expectedRules = 0;
+        for (int index = 0; index < BUILTINS.length; index++) {
+            if ((enabledMask & (1 << index)) != 0) {
+                expectedRules += builtinCounts.getOrDefault(BUILTINS[index].id, DEFAULT_BUILTIN_COUNTS[index]);
+            }
+        }
+        FilterRules.Builder builder = new FilterRules.Builder(expectedRules);
         builder.suffixes(new InputStreamReader(
                 new GZIPInputStream(app.getAssets().open("filters/psl.txt.gz"), GZIP_BUFFER),
                 StandardCharsets.UTF_8));

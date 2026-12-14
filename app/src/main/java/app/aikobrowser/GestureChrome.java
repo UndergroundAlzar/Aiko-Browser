@@ -20,6 +20,7 @@ import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.IntSupplier;
 
 /**
  * 185Hz GPU-composited gesture & chrome controller:
@@ -455,7 +456,7 @@ final class GestureChrome {
                 .start();
     }
 
-    void onPageScroll(int scrollY, int oldScrollY, int maxScrollY) {
+    void onPageScroll(int scrollY, int oldScrollY, IntSupplier maxScrollY) {
         if (!autoHideEnabled || bottomDeck == null || cb.isEditingAddress() || cb.isHomeVisible()) return;
         int dy = scrollY - oldScrollY;
         if (dy == 0) return;
@@ -470,9 +471,9 @@ final class GestureChrome {
 
         int hideThreshold = AikoTheme.dp(density, 28);
         int showThreshold = -AikoTheme.dp(density, 20);
-        int deckH = Math.max(0, bottomDeck.getHeight() - bottomDeck.getPaddingBottom());
-        if (!barHidden && scrollAccum > hideThreshold
-                && canAutoHideForScroll(maxScrollY, deckH, AikoTheme.dp(density, 96))) {
+        if (!barHidden && scrollAccum > hideThreshold) {
+            int deckH = Math.max(0, bottomDeck.getHeight() - bottomDeck.getPaddingBottom());
+            if (!canAutoHideForScroll(maxScrollY.getAsInt(), deckH, AikoTheme.dp(density, 96))) return;
             hideBar();
             scrollAccum = 0;
         } else if (barHidden && scrollAccum < showThreshold) {

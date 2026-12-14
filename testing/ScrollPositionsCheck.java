@@ -2,6 +2,17 @@ package app.aikobrowser;
 
 public final class ScrollPositionsCheck {
     public static void main(String[] args) {
+        check(ScrollPositions.percent(10, 0) == 0);
+        check(ScrollPositions.percent(-50, 1000) == 0);
+        check(ScrollPositions.percent(1010, 1000) == 100);
+        check(ScrollPositions.percent(834, 1000) == 83);
+        check(ScrollPositions.offset(83, 2000) == 1660);
+        check(ScrollPositions.offset(0, Integer.MAX_VALUE) == 0);
+        check(ScrollPositions.offset(100, Integer.MAX_VALUE) == Integer.MAX_VALUE);
+        for (int percent = 0; percent <= 100; percent++) {
+            int offset = ScrollPositions.offset(percent, Integer.MAX_VALUE);
+            check(ScrollPositions.percent(offset, Integer.MAX_VALUE) == percent);
+        }
         ScrollPositions positions = new ScrollPositions();
         String link = "https://forum.example/t/topic";
         positions.remember(0, link, 0, 1200);

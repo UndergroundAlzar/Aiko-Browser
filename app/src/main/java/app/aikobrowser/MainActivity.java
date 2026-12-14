@@ -190,6 +190,7 @@ public final class MainActivity extends Activity {
     // Chrome view hierarchy
     private FrameLayout root, viewport, page;
     private FrameLayout scrollTopPill;
+    private boolean scrollTopShown;
     private BrowserIcon scrollTopIcon;
     private View omniboxScrim;
     private View nightComfortOverlay;
@@ -437,11 +438,11 @@ public final class MainActivity extends Activity {
         // Flagship v0.5.0 engine stack: Service Worker adblock + Speculative Loading + 512MB UFS cache + HTTP/3 QUIC 0-RTT
         WebViewPerf.installServiceWorkerFilter(filter());
         WebViewPerf.applyFlagshipProfileTuning(activeProfile, isLowRam);
-        WebViewPerf.warmUpQuicHints(collectQuicHosts());
 
         if (current != null && current.url != null && current.view == null) {
             ensureWebViewAndLoad(current);
         }
+        WebViewPerf.warmUpQuicHints(collectQuicHosts());
         // Subtle home preconnect to configured search engine once engine is warm (honors Eco preload off)
         if (onHome && activeProfile.preloadLevel > PerfProfiles.PRELOAD_OFF) {
             String origin = SearchEngines.searchOrigin(SearchEngines.currentId(this), SearchEngines.customTemplate(this));
@@ -877,7 +878,6 @@ public final class MainActivity extends Activity {
 
         bottomDeck = new BottomDeckLayout();
         bottomDeck.setBackgroundColor(AikoTheme.SURFACE);
-        bottomDeck.setElevation(dp(6));
         root.addView(bottomDeck, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
 
         LinearLayout deckStack = new LinearLayout(this);
@@ -1203,12 +1203,10 @@ public final class MainActivity extends Activity {
         pwaLp.bottomMargin = dp(18);
         root.addView(pwaTogglePill, pwaLp);
 
-        // 185Hz Quick Scroll-to-Top floating pill (appears only on upward scroll deep in long pages)
         scrollTopPill = new FrameLayout(this);
         scrollTopPill.setBackground(AikoTheme.card(
                 (AikoTheme.SURFACE & 0x00FFFFFF) | 0xE8000000, AikoTheme.STROKE_ACCENT, density, dp(21)));
         scrollTopPill.setForeground(AikoTheme.ripple(AikoTheme.RIPPLE_ACCENT, dp(21)));
-        scrollTopPill.setElevation(dp(10));
         scrollTopPill.setContentDescription("返回顶部");
         scrollTopPill.setVisibility(View.GONE);
         scrollTopIcon = new BrowserIcon(this, BrowserIcon.Kind.UP);
@@ -1225,10 +1223,6 @@ public final class MainActivity extends Activity {
                         null);
             }
         });
-        FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(dp(42), dp(42), Gravity.BOTTOM | Gravity.END);
-        topLp.rightMargin = dp(14);
-        topLp.bottomMargin = dp(82);
-        root.addView(scrollTopPill, topLp);
 
         // Full-screen non-touch-intercepting AMOLED Night Comfort dimmer/warmth overlay
         nightComfortOverlay = new View(this) {
@@ -1352,7 +1346,8 @@ public final class MainActivity extends Activity {
             int divVis = (seamlessHomeDeck || capsuleStyle) ? View.INVISIBLE : View.VISIBLE;
             if (deckDivider.getVisibility() != divVis) deckDivider.setVisibility(divVis);
         }
-        float targetElev = (targetDeckVis == View.VISIBLE && !barHidden && !seamlessHomeDeck) ? dp(capsuleStyle ? 10 : 6) : 0f;
+        float targetElev = targetDeckVis == View.VISIBLE && !barHidden && (capsuleStyle || editingOmni)
+                ? dp(capsuleStyle ? 10 : 6) : 0f;
         if (bottomDeck.getElevation() != targetElev) bottomDeck.setElevation(targetElev);
 
         if (pwaTogglePill != null && pwaStandaloneMode) {
@@ -1363,19 +1358,18 @@ public final class MainActivity extends Activity {
                 pwaTogglePill.setLayoutParams(plp);
             }
         }
-        if (scrollTopPill != null) {
-            if (isFullscreen || onHome || editingOmni || findOpen || (imeBottom > insetBottom) || legacyImeOpen) {
-                hideScrollTopPill();
-            } else {
-                FrameLayout.LayoutParams tlp = (FrameLayout.LayoutParams) scrollTopPill.getLayoutParams();
-                int topRight = insetRight + dp(14);
-                int topBottom = vpBottom + dp(16);
-                if (tlp != null && (tlp.rightMargin != topRight || tlp.bottomMargin != topBottom)) {
-                    tlp.rightMargin = topRight;
-                    tlp.bottomMargin = topBottom;
-                    scrollTopPill.setLayoutParams(tlp);
-                }
+        if (scrollTopPill != null && pwaHideDeck && scrollTopPill.getParent() == root) {
+            FrameLayout.LayoutParams position = (FrameLayout.LayoutParams) scrollTopPill.getLayoutParams();
+            int right = insetRight + dp(14);
+            int bottom = insetBottom + dp(54);
+            if (position.rightMargin != right || position.bottomMargin != bottom) {
+                position.rightMargin = right;
+                position.bottomMargin = bottom;
+                scrollTopPill.setLayoutParams(position);
             }
+        }
+        if (isFullscreen || onHome || editingOmni || findOpen || (imeBottom > insetBottom) || legacyImeOpen) {
+            hideScrollTopPill();
         }
 
         boolean allowSnapTranslation = stateOverridesAutoHide || gestures == null || !gestures.isBarAnimating();
@@ -1635,6 +1629,16 @@ public final class MainActivity extends Activity {
             pwaTogglePill.setVisibility(pwaStandaloneMode ? View.VISIBLE : View.GONE);
             pwaTogglePill.setText(pwaControlsRevealed ? "隐栏" : "Aiko");
         }
+        boolean floating = pwaStandaloneMode && !pwaControlsRevealed;
+        ViewGroup parent = floating ? root : addressRow;
+        if (scrollTopPill.getParent() != parent) {
+            if (scrollTopPill.getParent() != null) ((ViewGroup) scrollTopPill.getParent()).removeView(scrollTopPill);
+            if (floating) {
+                root.addView(scrollTopPill, new FrameLayout.LayoutParams(dp(42), dp(42), Gravity.BOTTOM | Gravity.END));
+            } else {
+                addressRow.addView(scrollTopPill, addressRow.indexOfChild(actionButton), new LinearLayout.LayoutParams(dp(36), dp(36)));
+            }
+        }
         applyInsetsLayout();
     }
 
@@ -1652,7 +1656,8 @@ public final class MainActivity extends Activity {
     private void showScrollTopPill() {
         if (scrollTopPill == null || isDestroyed() || onHome || fullscreen != null) return;
         handler.removeCallbacks(hideScrollTopTask);
-        if (scrollTopPill.getVisibility() != View.VISIBLE) {
+        if (!scrollTopShown) {
+            scrollTopShown = true;
             scrollTopPill.animate().cancel();
             scrollTopPill.setAlpha(0f);
             scrollTopPill.setScaleX(0.86f);
@@ -1667,8 +1672,9 @@ public final class MainActivity extends Activity {
     }
 
     private void hideScrollTopPill() {
+        if (!scrollTopShown) return;
+        scrollTopShown = false;
         handler.removeCallbacks(hideScrollTopTask);
-        if (scrollTopPill == null || scrollTopPill.getVisibility() != View.VISIBLE) return;
         scrollTopPill.animate().cancel();
         scrollTopPill.animate()
                 .alpha(0f).scaleX(0.86f).scaleY(0.86f)
@@ -3611,6 +3617,7 @@ public final class MainActivity extends Activity {
 
     private final class ScrollWebView extends WebView {
         Tab owner;
+        private final java.util.function.IntSupplier scrollRange = this::maxScrollY;
 
         ScrollWebView(android.content.Context context, Tab owner) {
             super(context);
@@ -3631,7 +3638,7 @@ public final class MainActivity extends Activity {
                     && fullscreen == null && findTarget == null
                     && imeBottom <= insetBottom && !legacyImeOpen
                     && !isAnyOmniboxFocused()) {
-                gestures.onPageScroll(t, oldt, maxScrollY());
+                gestures.onPageScroll(t, oldt, scrollRange);
                 int vh = getHeight();
                 if (vh > 0 && t > vh * 2 && oldt - t > dp(10)) {
                     showScrollTopPill();
@@ -4698,6 +4705,70 @@ public final class MainActivity extends Activity {
 
     // ==================== CLEAN 2-TIER CUSTOMIZABLE MENU ====================
 
+    private void addPageSeekBar(LinearLayout body, Dialog dialog, Tab tab) {
+        ScrollWebView web = (ScrollWebView) tab.view;
+        int range = web.maxScrollY();
+        if (web.getHeight() <= 0 || range < 2 * web.getHeight()) return;
+        String url = tab.url;
+        int initial = ScrollPositions.percent(web.getScrollY(), range);
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(8), 0, dp(8), 0);
+        row.addView(label("页内定位", 13, AikoTheme.TEXT));
+        SeekBar slider = new SeekBar(this);
+        slider.setContentDescription("页内定位");
+        slider.setMax(100);
+        slider.setProgress(initial);
+        slider.setProgressTintList(ColorStateList.valueOf(AikoTheme.ACCENT));
+        slider.setThumbTintList(ColorStateList.valueOf(AikoTheme.ACCENT));
+        row.addView(slider, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        TextView value = label(initial + "%", 13, AikoTheme.ACCENT);
+        value.setGravity(Gravity.END);
+        row.addView(value, new LinearLayout.LayoutParams(dp(44), -2));
+        body.addView(row, new LinearLayout.LayoutParams(-1, -2));
+
+        class PageSeekListener implements SeekBar.OnSeekBarChangeListener, View.OnTouchListener {
+            private boolean tracking;
+            private boolean released;
+            private int previous = initial;
+
+            @Override public boolean onTouch(View view, MotionEvent event) {
+                released = event.getActionMasked() == MotionEvent.ACTION_UP
+                        && event.getY() >= -view.getHeight() && event.getY() <= 2 * view.getHeight();
+                return false;
+            }
+
+            @Override public void onStartTrackingTouch(SeekBar bar) { tracking = true; }
+
+            @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                value.setText(progress + "%");
+                if (fromUser && !tracking) {
+                    previous = progress;
+                    jump(progress);
+                }
+            }
+
+            @Override public void onStopTrackingTouch(SeekBar bar) {
+                tracking = false;
+                if (!released) {
+                    bar.setProgress(previous);
+                    return;
+                }
+                jump(bar.getProgress());
+                dialog.dismiss();
+            }
+
+            private void jump(int percent) {
+                if (tab != current || tab.view != web || onHome || !url.equals(tab.url)) return;
+                setScrollTarget(tab, null);
+                web.scrollTo(web.getScrollX(), ScrollPositions.offset(percent, web.maxScrollY()));
+            }
+        }
+        PageSeekListener listener = new PageSeekListener();
+        slider.setOnTouchListener(listener);
+        slider.setOnSeekBarChangeListener(listener);
+    }
+
     private void showTools() {
         Tab tab = current;
         String url = tab == null ? null : tab.url;
@@ -4720,6 +4791,8 @@ public final class MainActivity extends Activity {
         sheetAction(dialog, quick, PRIVATE, "无痕", true, () -> startActivity(new Intent(this, PrivateActivity.class)));
         sheetAction(dialog, quick, DOWNLOAD, "下载", true, this::showDownloads);
         sheetAction(dialog, quick, SETTINGS, "设置中心", true, () -> SettingsCenterUi.showSettingsCenter(settingsHost));
+
+        if (pageOpen) addPageSeekBar(body, dialog, tab);
 
         // 2. User-Customizable 1st-Tier Quick Tools (clean 6 defaults + live Edit pill)
         LinearLayout customHead = new LinearLayout(this);

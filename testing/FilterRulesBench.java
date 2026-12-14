@@ -558,7 +558,8 @@ public final class FilterRulesBench {
 
     private static CompileTiming compileLists(Path root, String[] ids) throws IOException {
         long tStart = System.nanoTime();
-        FilterRules.Builder b = new FilterRules.Builder();
+        int expectedRules = ids.length == 7 ? 152000 : 134000;
+        FilterRules.Builder b = new FilterRules.Builder(expectedRules);
         b.suffixes(gzip(root, "psl"));
         long tPsl = System.nanoTime();
         for (String id : ids) b.read(gzip(root, id), id);

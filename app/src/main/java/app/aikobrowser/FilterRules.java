@@ -1252,7 +1252,7 @@ final class FilterRules {
     // --- Builder ---
 
     static final class Builder {
-        private final HostTable.Builder hosts = new HostTable.Builder(64);
+        private final HostTable.Builder hosts;
         private final HostTable.Builder pageExceptions = new HostTable.Builder(16);
         private final HostTable.Builder cosmetics = new HostTable.Builder(64);
         private final ArrayList<PendingFragment> blockFrags = new ArrayList<>();
@@ -1266,6 +1266,16 @@ final class FilterRules {
         private LongHashSet seenLines;
         private int uniqueLines;
         int networkCount, cosmeticCount, skipped;
+
+        Builder() {
+            this(0);
+        }
+
+        Builder(long expectedRules) {
+            int capacity = expectedRules < 32768 ? 0 : (int) Math.min(expectedRules, 262144);
+            hosts = new HostTable.Builder(Math.max(64, capacity));
+            if (capacity > 0) seenLines = new LongHashSet(capacity * 2);
+        }
 
         void suffixes(Reader input) throws IOException {
             try (BufferedReader reader = new BufferedReader(input, 32768)) {
