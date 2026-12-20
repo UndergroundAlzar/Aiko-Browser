@@ -116,6 +116,9 @@ final class DownloadQueue {
     boolean running() { return running; }
 
     void enqueue(DownloadRecord record) throws IOException {
+        if (record == null || record.phase != DownloadRecord.TRANSFERRING) {
+            throw new IOException("只能将新下载任务加入队列");
+        }
         if (pending.size() >= MAX_PENDING) throw new IOException("下载队列已满");
         List<Entry> next = new ArrayList<>(pending);
         next.add(new Entry(UUID.randomUUID().toString().replace("-", ""), record));
@@ -123,7 +126,8 @@ final class DownloadQueue {
     }
 
     void setRunning(boolean value) throws IOException {
-        if (value != running) commit(pending, history, value);
+        boolean nextRun = value && !pending.isEmpty();
+        if (nextRun != running) commit(pending, history, nextRun);
     }
 
     boolean dropWaiting(String id) throws IOException {

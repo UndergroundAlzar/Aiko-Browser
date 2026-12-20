@@ -42,16 +42,22 @@ public final class BrowserLibrary {
 
     public static final class Entry {
         public final String url, title;
+        final String lowerUrl, lowerTitle;
+        final long charMask;
 
         public Entry(String url, String title) {
             this.url = url;
             this.title = title == null || title.trim().isEmpty() ? url : title.trim();
+            this.lowerUrl = url == null ? "" : url.toLowerCase(Locale.ROOT);
+            this.lowerTitle = this.title == null ? "" : this.title.toLowerCase(Locale.ROOT);
+            this.charMask = computeCharMask(this.lowerTitle) | computeCharMask(this.lowerUrl);
         }
     }
 
     private final SharedPreferences storage;
     private final Object lock = new Object();
     private LinkedHashMap<String, Entry> bookmarks, history, pins;
+    private Entry[] bookmarksDescCache, historyDescCache;
     private boolean dirty;
 
     public BrowserLibrary(SharedPreferences storage) {
@@ -89,6 +95,7 @@ public final class BrowserLibrary {
             LinkedHashMap<String, Entry> list = bookmarksLocked();
             if (list.containsKey(url) || list.size() >= BOOKMARK_LIMIT) return;
             list.put(url, new Entry(url, title));
+            bookmarksDescCache = null;
             snapshot = new ArrayList<>(list.values());
         }
         saveAsync(KEY_BOOKMARKS, snapshot);
@@ -100,6 +107,7 @@ public final class BrowserLibrary {
         synchronized (lock) {
             LinkedHashMap<String, Entry> list = bookmarksLocked();
             if (list.remove(url) == null) return;
+            bookmarksDescCache = null;
             snapshot = new ArrayList<>(list.values());
         }
         saveAsync(KEY_BOOKMARKS, snapshot);
@@ -111,6 +119,7 @@ public final class BrowserLibrary {
             LinkedHashMap<String, Entry> list = historyLocked();
             Entry old = list.remove(url);
             append(list, new Entry(url, title == null && old != null ? old.title : title), HISTORY_LIMIT);
+            historyDescCache = null;
             dirty = true;
         }
     }
@@ -122,6 +131,7 @@ public final class BrowserLibrary {
             Entry updated = new Entry(url, title);
             if (!updated.title.equals(history.get(url).title)) {
                 history.put(url, updated);
+                historyDescCache = null;
                 dirty = true;
             }
         }
@@ -139,6 +149,7 @@ public final class BrowserLibrary {
     public void clearHistory() {
         synchronized (lock) {
             historyLocked().clear();
+            historyDescCache = null;
             dirty = false;
         }
         IO.execute(() -> storage.edit().remove(KEY_HISTORY).apply());
@@ -157,42 +168,102 @@ public final class BrowserLibrary {
     /** Instant case-insensitive search across bookmarks (priority) and history, deduplicated by URL. */
     public List<Entry> search(String query, int limit) {
         if (limit <= 0) return Collections.emptyList();
-        String trimmed = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
-        String[] terms = trimmed.isEmpty() ? new String[0] : trimmed.split("\\s+");
-
-        ArrayList<Entry> bSnap, hSnap;
+        Entry[] bSnap, hSnap;
         synchronized (lock) {
-            bSnap = new ArrayList<>(bookmarksLocked().values());
-            hSnap = new ArrayList<>(historyLocked().values());
+            if (bookmarksDescCache == null) bookmarksDescCache = reverseArray(bookmarksLocked());
+            if (historyDescCache == null) historyDescCache = reverseArray(historyLocked());
+            bSnap = bookmarksDescCache;
+            hSnap = historyDescCache;
         }
-        Collections.reverse(bSnap);
-        Collections.reverse(hSnap);
 
         ArrayList<Entry> out = new ArrayList<>(Math.min(limit, 16));
-        HashSet<String> seen = new HashSet<>();
-        collectMatches(bSnap, terms, limit, seen, out);
-        if (out.size() < limit) collectMatches(hSnap, terms, limit, seen, out);
+        HashSet<String> seen = limit > 24 ? new HashSet<>(Math.min(limit * 2, 128)) : null;
+        String[] terms = splitTermsLower(query);
+        long qMask = 0L;
+        for (int i = 0; i < terms.length; i++) qMask |= computeCharMask(terms[i]);
+        collectMatches(bSnap, terms, qMask, limit, seen, out);
+        if (out.size() < limit) collectMatches(hSnap, terms, qMask, limit, seen, out);
         return out;
     }
 
-    private static void collectMatches(List<Entry> source, String[] terms, int limit,
+    private static Entry[] reverseArray(LinkedHashMap<String, Entry> map) {
+        int n = map.size();
+        if (n == 0) return new Entry[0];
+        Entry[] arr = new Entry[n];
+        int idx = n - 1;
+        for (Entry e : map.values()) arr[idx--] = e;
+        return arr;
+    }
+
+    private static String[] splitTermsLower(String query) {
+        if (query == null) return new String[0];
+        int len = query.length();
+        int start = 0;
+        while (start < len && Character.isWhitespace(query.charAt(start))) start++;
+        while (len > start && Character.isWhitespace(query.charAt(len - 1))) len--;
+        if (start >= len) return new String[0];
+        int firstSpace = -1;
+        for (int i = start; i < len; i++) {
+            if (Character.isWhitespace(query.charAt(i))) { firstSpace = i; break; }
+        }
+        if (firstSpace < 0) {
+            return new String[]{query.substring(start, len).toLowerCase(Locale.ROOT)};
+        }
+        ArrayList<String> list = new ArrayList<>(4);
+        int p = start;
+        while (p < len) {
+            while (p < len && Character.isWhitespace(query.charAt(p))) p++;
+            if (p >= len) break;
+            int e = p;
+            while (e < len && !Character.isWhitespace(query.charAt(e))) e++;
+            list.add(query.substring(p, e).toLowerCase(Locale.ROOT));
+            p = e;
+        }
+        return list.toArray(new String[0]);
+    }
+
+    private static long computeCharMask(String lower) {
+        long mask = 0L;
+        if (lower == null) return 0L;
+        int len = lower.length();
+        for (int i = 0; i < len; i++) {
+            char c = lower.charAt(i);
+            if (c >= 'a' && c <= 'z') mask |= 1L << (c - 'a');
+            else if (c >= '0' && c <= '9') mask |= 1L << (26 + (c - '0'));
+            else if (c < 128) mask |= 1L << (36 + (c & 15));
+            else mask |= 1L << (52 + ((c ^ (c >>> 6)) % 12));
+        }
+        return mask;
+    }
+
+    private static void collectMatches(Entry[] source, String[] terms, long qMask, int limit,
                                        HashSet<String> seen, List<Entry> out) {
-        for (int i = 0; i < source.size() && out.size() < limit; i++) {
-            Entry e = source.get(i);
-            if (seen.contains(e.url)) continue;
+        int tLen = terms.length;
+        for (int i = 0; i < source.length && out.size() < limit; i++) {
+            Entry e = source[i];
+            if (tLen > 0 && (e.charMask & qMask) != qMask) continue;
             if (matchesAll(e, terms)) {
-                seen.add(e.url);
-                out.add(e);
+                if (seen != null) {
+                    if (seen.add(e.url)) out.add(e);
+                } else if (!containsUrl(out, e.url)) {
+                    out.add(e);
+                }
             }
         }
     }
 
+    private static boolean containsUrl(List<Entry> list, String url) {
+        for (int i = 0, n = list.size(); i < n; i++) {
+            if (list.get(i).url.equals(url)) return true;
+        }
+        return false;
+    }
     private static boolean matchesAll(Entry e, String[] terms) {
-        if (terms.length == 0) return true;
-        String lowerTitle = e.title.toLowerCase(Locale.ROOT);
-        String lowerUrl = e.url.toLowerCase(Locale.ROOT);
-        for (String term : terms) {
-            if (!lowerTitle.contains(term) && !lowerUrl.contains(term)) return false;
+        int n = terms.length;
+        if (n == 0) return true;
+        for (int i = 0; i < n; i++) {
+            String term = terms[i];
+            if (e.lowerTitle.indexOf(term) < 0 && e.lowerUrl.indexOf(term) < 0) return false;
         }
         return true;
     }
@@ -296,7 +367,10 @@ public final class BrowserLibrary {
                     added++;
                 }
             }
-            if (added > 0) snapshot = new ArrayList<>(list.values());
+            if (added > 0) {
+                bookmarksDescCache = null;
+                snapshot = new ArrayList<>(list.values());
+            }
         }
         if (snapshot != null) saveAsync(KEY_BOOKMARKS, snapshot);
         return added;

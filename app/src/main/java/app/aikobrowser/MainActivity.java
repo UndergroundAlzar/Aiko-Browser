@@ -176,6 +176,9 @@ public final class MainActivity extends Activity {
     private StartPageConfig startPageConfig;
     private MenuConfig menuConfig;
     private BangCatalog bangCatalog;
+    private SessionVault sessionVault;
+    private boolean zenFocusMode;
+    private boolean globalNoImageMode;
     private BabelConfig babelConfig;
     private BabelEngine babelEngine;
     private BabelUi babelUi;
@@ -378,6 +381,7 @@ public final class MainActivity extends Activity {
         startPageConfig = new StartPageConfig(this);
         menuConfig = new MenuConfig(this);
         bangCatalog = new BangCatalog(this);
+        sessionVault = new SessionVault(this);
         babelConfig = new BabelConfig(this);
         babelEngine = new BabelEngine(babelConfig);
         readAloud = new AikoV040Ui.ReadAloudController(this, this::toast);
@@ -3423,9 +3427,205 @@ public final class MainActivity extends Activity {
             case SETTINGS:
                 AikoV040Ui.showCustomizationSheet(v040Host);
                 break;
+            case CMD:
+                openCommandPalette();
+                break;
+            case SESSIONS:
+                openSessionVault();
+                break;
+            case TELEMETRY:
+                openTelemetryHud();
+                break;
+            case MARKDOWN:
+                extractCurrentPageMarkdown();
+                break;
+            case TOC:
+                openPageTocSheet();
+                break;
+            case FOCUS:
+                toggleZenFocusMode();
+                break;
+            case NO_IMAGES:
+                toggleNoImageMode();
+                break;
             default:
                 break;
         }
+    }
+
+    private void openCommandPalette() {
+        ArrayList<CommandPalette.Item> items = new ArrayList<>(64);
+        for (int i = 0; i < tabs.size(); i++) {
+            Tab t = tabs.get(i);
+            if (t == null) continue;
+            String title = (t.title == null || t.title.trim().isEmpty())
+                    ? (t.url == null ? "新标签页" : t.url) : t.title;
+            items.add(new CommandPalette.Item(CommandPalette.Kind.TAB, title,
+                    t.url == null ? "原生主页" : t.url, t.url == null ? "" : t.url, null, null, i));
+        }
+        for (MenuConfig.ActionId act : MenuConfig.ActionId.values()) {
+            items.add(new CommandPalette.Item(CommandPalette.Kind.ACTION, act.label,
+                    actionDynamicSubtitle(act), act.id, act, null, -1));
+        }
+        for (BangCatalog.SlashCmd sc : BangCatalog.SlashCmd.values()) {
+            String lbl = BangCatalog.slashLabel(sc);
+            if (!lbl.isEmpty()) {
+                items.add(new CommandPalette.Item(CommandPalette.Kind.SLASH, lbl,
+                        "斜杠快捷指令", lbl, null, sc, -1));
+            }
+        }
+        if (library != null) {
+            List<BrowserLibrary.Entry> bms = library.pages(true);
+            for (int i = 0; i < bms.size() && i < 80; i++) {
+                BrowserLibrary.Entry e = bms.get(i);
+                items.add(new CommandPalette.Item(CommandPalette.Kind.BOOKMARK, e.title,
+                        e.url, e.url, null, null, -1));
+            }
+            List<BrowserLibrary.Entry> his = library.pages(false);
+            for (int i = 0; i < his.size() && i < 40; i++) {
+                BrowserLibrary.Entry e = his.get(i);
+                items.add(new CommandPalette.Item(CommandPalette.Kind.HISTORY, e.title,
+                        e.url, e.url, null, null, -1));
+            }
+        }
+        CommandPalette.showSheet(this, density, items, item -> {
+            if (item == null) return;
+            switch (item.kind) {
+                case TAB:
+                    if (item.tabIndex >= 0 && item.tabIndex < tabs.size()) {
+                        showTab(tabs.get(item.tabIndex), false);
+                    }
+                    break;
+                case ACTION:
+                    executeMenuAction(item.actionId);
+                    break;
+                case SLASH:
+                    executeSlashCommand(item.slashCmd);
+                    break;
+                case BOOKMARK:
+                case HISTORY:
+                case BANG:
+                    if (HttpUrlUtil.isHttp(item.payload)) navigate(item.payload);
+                    break;
+            }
+        });
+    }
+
+    private void openSessionVault() {
+        if (sessionVault == null) sessionVault = new SessionVault(this);
+        sessionVault.showSheet(this, density, new SessionVault.Host() {
+            @Override public List<SessionVault.SavedTab> captureOpenTabs() {
+                ArrayList<SessionVault.SavedTab> out = new ArrayList<>();
+                for (Tab t : tabs) {
+                    if (t != null && HttpUrlUtil.isHttp(t.url)) {
+                        out.add(new SessionVault.SavedTab(t.url, t.title));
+                    }
+                }
+                return out;
+            }
+            @Override public int currentActiveIndex() {
+                int idx = 0;
+                for (Tab t : tabs) {
+                    if (t == current) return idx;
+                    if (t != null && HttpUrlUtil.isHttp(t.url)) idx++;
+                }
+                return 0;
+            }
+            @Override public void restoreWorkspace(SessionVault.Workspace ws, boolean replaceCurrent) {
+                if (ws == null || ws.tabs.isEmpty()) return;
+                if (replaceCurrent) {
+                    ArrayList<Tab> old = new ArrayList<>(tabs);
+                    for (SessionVault.SavedTab st : ws.tabs) {
+                        if (tabs.size() >= MAX_TABS) break;
+                        addTab(st.url, false);
+                    }
+                    for (Tab t : old) {
+                        if (tabs.size() > 1) closeTab(t);
+                    }
+                } else {
+                    int opened = 0;
+                    for (SessionVault.SavedTab st : ws.tabs) {
+                        if (tabs.size() >= MAX_TABS) break;
+                        addTab(st.url, false);
+                        opened++;
+                    }
+                    if (opened == 0) {
+                        toast("已达到 " + MAX_TABS + " 个标签上限");
+                        return;
+                    }
+                }
+                toast("已恢复工作区「" + ws.name + "」(" + ws.tabs.size() + " 页)");
+            }
+            @Override public void copyMarkdown(String markdown) {
+                copyText("工作区链接", markdown, "已复制工作区 Markdown 链接列表");
+            }
+            @Override public void showToast(String msg) { toast(msg); }
+        });
+    }
+
+    private void openTelemetryHud() {
+        String perfInfo = (activeProfile != null ? activeProfile.name : "均衡")
+                + " · " + WebViewPerf.flagshipFeatureSummary();
+        BrowserTelemetry.showSheet(this, density, filter().currentRules(), perfInfo);
+    }
+
+    private void extractCurrentPageMarkdown() {
+        Tab tab = current;
+        if (tab == null || tab.view == null || !HttpUrlUtil.isHttp(tab.url)) {
+            toast("请先打开网页");
+            return;
+        }
+        tab.view.evaluateJavascript(PageDigest.extractMarkdownScript(), raw -> {
+            String md = PageDigest.unwrapJsString(raw);
+            if (md.isEmpty()) {
+                toast("未提取到正文内容");
+            } else {
+                PageDigest.ReadingStats st = PageDigest.estimateReadingStats(md);
+                copyText("页面 Markdown", md, "已复制整页 Markdown（" + st.formatLabel() + "）");
+            }
+        });
+    }
+
+    private void openPageTocSheet() {
+        Tab tab = current;
+        if (tab == null || tab.view == null || !HttpUrlUtil.isHttp(tab.url)) {
+            toast("请先打开网页");
+            return;
+        }
+        final WebView targetView = tab.view;
+        targetView.evaluateJavascript(PageDigest.extractTocScript(), rawToc -> {
+            List<PageDigest.Heading> headings = PageDigest.parseHeadingsJson(rawToc);
+            targetView.evaluateJavascript("(function(){return (document.body&&document.body.innerText)||'';})();", rawBody -> {
+                PageDigest.ReadingStats stats = PageDigest.estimateReadingStats(PageDigest.unwrapJsString(rawBody));
+                PageDigest.showTocSheet(this, density, headings, stats,
+                        idx -> targetView.evaluateJavascript(PageDigest.scrollToHeadingScript(idx), null),
+                        this::extractCurrentPageMarkdown);
+            });
+        });
+    }
+
+    private void toggleZenFocusMode() {
+        Tab tab = current;
+        if (tab == null || tab.view == null || !HttpUrlUtil.isHttp(tab.url)) {
+            toast("请先打开网页");
+            return;
+        }
+        zenFocusMode = !zenFocusMode;
+        tab.view.evaluateJavascript(PageDigest.zenFocusCssScript(zenFocusMode), null);
+        toast(zenFocusMode ? "已开启禅意专注模式（隐藏侧栏与推荐干扰）" : "已关闭禅意专注模式");
+    }
+
+    private void toggleNoImageMode() {
+        globalNoImageMode = !globalNoImageMode;
+        for (Tab t : tabs) {
+            if (t != null && t.view != null) {
+                WebSettings s = t.view.getSettings();
+                SiteProfile prof = siteProfile(t.url);
+                boolean block = globalNoImageMode || (prof != null && prof.blockImages);
+                if (s.getBlockNetworkImage() != block) s.setBlockNetworkImage(block);
+            }
+        }
+        toast(globalNoImageMode ? "已开启极速省流无图模式" : "已恢复网页图片加载");
     }
 
     private void navigate(String url) {
@@ -3535,7 +3735,8 @@ public final class MainActivity extends Activity {
         WebSettings settings = view.getSettings();
         int textZoom = Math.round(tab.baseTextZoom * profile.zoom / 100f);
         if (settings.getTextZoom() != textZoom) settings.setTextZoom(textZoom);
-        if (settings.getBlockNetworkImage() != profile.blockImages) settings.setBlockNetworkImage(profile.blockImages);
+        boolean effectiveBlockImages = globalNoImageMode || profile.blockImages;
+        if (settings.getBlockNetworkImage() != effectiveBlockImages) settings.setBlockNetworkImage(effectiveBlockImages);
         if (!updateAgent || tab.desktopApplied == profile.desktop) return;
         if (profile.desktop && !hasDesktopAgent()) return;
         if (stopOldLoad && view.getProgress() < 100) view.stopLoading();
@@ -4945,6 +5146,24 @@ public final class MainActivity extends Activity {
             case CLEAN_CACHE:
                 SettingsCenterUi.showStorageCleaner(settingsHost);
                 break;
+            case COMMAND_PALETTE:
+                openCommandPalette();
+                break;
+            case SESSION_VAULT:
+                openSessionVault();
+                break;
+            case TELEMETRY_HUD:
+                openTelemetryHud();
+                break;
+            case PAGE_DIGEST:
+                openPageTocSheet();
+                break;
+            case ZEN_FOCUS:
+                toggleZenFocusMode();
+                break;
+            case NO_IMAGE_MODE:
+                toggleNoImageMode();
+                break;
         }
     }
 
@@ -4985,6 +5204,18 @@ public final class MainActivity extends Activity {
                 return AikoTheme.modeShortLabel(AikoTheme.loadMode(this));
             case CUSTOM_HOME:
                 return startPageConfig.resolveHomeUrl() == null ? "原生主页 · 护眼/字体" : "自定义主页";
+            case SESSION_VAULT: {
+                int n = sessionVault != null ? sessionVault.list().size() : 0;
+                return n > 0 ? ("已存 " + n + " 个工作区") : action.defaultSub;
+            }
+            case TELEMETRY_HUD: {
+                long blk = BrowserTelemetry.totalAdsBlocked();
+                return blk > 0 ? ("已拦 " + blk + " 次 · 省 " + BrowserTelemetry.formatBytes(BrowserTelemetry.estimatedSavedBytes())) : action.defaultSub;
+            }
+            case ZEN_FOCUS:
+                return zenFocusMode ? "专注中 · 点按关闭" : action.defaultSub;
+            case NO_IMAGE_MODE:
+                return globalNoImageMode ? "已开启极速无图" : action.defaultSub;
             default:
                 return action.defaultSub;
         }
@@ -5005,6 +5236,8 @@ public final class MainActivity extends Activity {
             case PERF_ENGINE: return PerfProfiles.ID_RAMPAGE.equals(activeProfile.id);
             case THEME_STUDIO: return !AikoTheme.MODE_OBSIDIAN.equals(AikoTheme.loadMode(this));
             case CUSTOM_HOME: return startPageConfig.isNightFilterEnabled() || startPageConfig.resolveHomeUrl() != null;
+            case ZEN_FOCUS: return zenFocusMode;
+            case NO_IMAGE_MODE: return globalNoImageMode;
             default: return false;
         }
     }
@@ -5021,10 +5254,16 @@ public final class MainActivity extends Activity {
             case VIDEO_BOOSTER:
             case PERF_ENGINE:
             case CUSTOM_HOME:
+            case COMMAND_PALETTE:
+            case SESSION_VAULT:
+            case TELEMETRY_HUD:
+            case PAGE_DIGEST:
                 return AikoTheme.ACCENT_CYAN;
             case DEVTOOLS:
             case TAB_MUTE:
             case CLEAN_CACHE:
+            case ZEN_FOCUS:
+            case NO_IMAGE_MODE:
                 return AikoTheme.AMBER;
             default:
                 return AikoTheme.ACCENT;
@@ -8562,6 +8801,7 @@ public final class MainActivity extends Activity {
         if (PerfProfiles.isCleanLinksEnabled(this) && HttpUrlUtil.isHttp(rawUrl)) {
             String stripped = UrlCleaner.clean(rawUrl);
             cleaned = UrlCleaner.wasCleaned(rawUrl, stripped);
+            if (cleaned) BrowserTelemetry.recordUrlCleaned();
             out = stripped;
         }
         copyText(labelText, out, cleaned ? "已复制干净链接（已去除追踪参数）" : "已复制链接");
@@ -8573,6 +8813,7 @@ public final class MainActivity extends Activity {
         if (PerfProfiles.isCleanLinksEnabled(this) && HttpUrlUtil.isHttp(url)) {
             String stripped = UrlCleaner.clean(url);
             if (UrlCleaner.wasCleaned(url, stripped)) {
+                BrowserTelemetry.recordUrlCleaned();
                 out = stripped;
                 toast("已自动去除链接追踪参数");
             }

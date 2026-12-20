@@ -1,13 +1,13 @@
-# Aiko Browser 0.5.2 构建与验证
+# Aiko Browser 0.6.0 构建与验证
 
 [中文首页](../README.md) · [English overview](README.en.md) · [使用指南](CUSTOMIZATION.md)
 
 ## 校验发行 APK
 
-应用包名为 `app.aikobrowser`，版本为 0.5.2（versionCode 17），最低 Android 10 / API 29，目标 API 36。把同一发行版的 APK 与校验清单下载到同一目录。[v0.5.2 APK](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.5.2/Aiko-Browser-0.5.2.apk) · [SHA256SUMS.txt](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.5.2/SHA256SUMS.txt)
+应用包名为 `app.aikobrowser`，版本为 0.6.0（versionCode 18），最低 Android 10 / API 29，目标 API 36。把同一发行版的 APK 与校验清单下载到同一目录。[v0.6.0 APK](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.6.0/Aiko-Browser-0.6.0.apk) · [SHA256SUMS.txt](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.6.0/SHA256SUMS.txt)
 
 ```powershell
-$apk = 'Aiko-Browser-0.5.2.apk'
+$apk = 'Aiko-Browser-0.6.0.apk'
 Get-FileHash -Algorithm SHA256 -LiteralPath $apk
 Get-Content -LiteralPath ./SHA256SUMS.txt | Select-String -SimpleMatch $apk
 & "$env:ANDROID_HOME/build-tools/36.0.0/apksigner.bat" verify --verbose --print-certs $apk
@@ -23,7 +23,7 @@ Get-Content -LiteralPath ./SHA256SUMS.txt | Select-String -SimpleMatch $apk
 pwsh -NoProfile -File ./build.ps1
 ```
 
-默认产物为 `build/Aiko-Browser-0.5.2.apk`。脚本使用 aapt2、javac、R8、zipalign 和 apksigner，并检查 APK 内资源路径、过滤规则与 Babel 等必需资源。[构建脚本](../build.ps1)
+默认产物为 `build/Aiko-Browser-0.6.0.apk`。脚本使用 aapt2、javac、R8、zipalign 和 apksigner，并检查 APK 内资源路径、过滤规则与 Babel 等必需资源。[构建脚本](../build.ps1)
 
 默认本地签名密钥在 `build/local-preview.p12`。请保留自己的签名密钥，以便覆盖升级本地构建。已有密钥可通过 `-SigningKey`、`-SigningAlias` 及环境变量 `AIKO_KEYSTORE_PASSWORD` 指定。也可用 `-JavaHome`、`-AndroidJar`、`-BuildTools` 或 `-OutputFile` 指定工具及输出位置。
 
@@ -48,6 +48,8 @@ pwsh -NoProfile -File ./testing/run_benchmarks.ps1 -IncludeChromiumSmoke
 | --- | --- |
 | `DownloadQueueCheck`、`RangeDownloadCheck` | 队列顺序、旧任务迁移、完成记录，以及本地 HTTP 服务的分片下载与续传。使用 `-SkipDownloadTest` 会跳过后者。 |
 | `V040EnginesCheck` | 起始页设置持久化、Service Worker 来源与规则例外、v1 / 加密备份往返、快照迁移及错误处理。 |
+| `PropertyAndInvariantSuite` | 30 条数学属性与 44,522 次随机/对抗检验（覆盖全历史 Bug、7 个新发反例与 v0.6.0 新模块）。 |
+| `HyperionBench` | v0.5.2 与 v0.6.0 同进程热/冷性能对比基准（过滤、CSS、PSL、URL 清洗、书签搜索、QR 编码）。 |
 | `babel_dom_check.mjs` | 无头 Chromium 上的逐段刷新、乱序回包、可见区懒翻译、五种排版及关闭后的 DOM 清理。 |
 | `userscript_chromium_smoke.mjs` | 严格 CSP 页面中的脚本执行，随 `-IncludeChromiumSmoke` 启用。 |
 

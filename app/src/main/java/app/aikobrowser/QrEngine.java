@@ -111,26 +111,21 @@ public final class QrEngine {
 
         int bestMask = 0;
         int bestPenalty = Integer.MAX_VALUE;
-        boolean[][] bestMatrix = null;
-
+        boolean[][] work = new boolean[size][size];
+        int[] runHist = new int[7];
         for (int mask = 0; mask < 8; mask++) {
-            boolean[][] candidate = copyMatrix(base);
-            applyMask(candidate, isFunction, mask);
-            drawFormatBits(candidate, mask);
-            int penalty = computePenalty(candidate);
+            copyMatrixInto(base, work);
+            applyMask(work, isFunction, mask);
+            drawFormatBits(work, mask);
+            int penalty = computePenalty(work, runHist);
             if (penalty < bestPenalty) {
                 bestPenalty = penalty;
                 bestMask = mask;
-                bestMatrix = candidate;
             }
         }
-        // Keep bestMask referenced cleanly (format bits already written into bestMatrix).
-        if (bestMatrix == null) {
-            bestMatrix = copyMatrix(base);
-            applyMask(bestMatrix, isFunction, bestMask);
-            drawFormatBits(bestMatrix, bestMask);
-        }
-        return bestMatrix;
+        applyMask(base, isFunction, bestMask);
+        drawFormatBits(base, bestMask);
+        return base;
     }
 
     /** Renders a crisp pixel-aligned square QR code Bitmap with standard 4-module quiet zone. */
@@ -152,11 +147,16 @@ public final class QrEngine {
         for (int r = 0; r < n; r++) {
             float top = (r + QUIET_ZONE) * cell;
             float bottom = (r + QUIET_ZONE + 1) * cell;
-            for (int c = 0; c < n; c++) {
-                if (!matrix[r][c]) continue;
+            boolean[] row = matrix[r];
+            int c = 0;
+            while (c < n) {
+                if (!row[c]) { c++; continue; }
+                int runEnd = c + 1;
+                while (runEnd < n && row[runEnd]) runEnd++;
                 float left = (c + QUIET_ZONE) * cell;
-                float right = (c + QUIET_ZONE + 1) * cell;
+                float right = (runEnd + QUIET_ZONE) * cell;
                 canvas.drawRect(left, top, right + 0.25f, bottom + 0.25f, paint);
+                c = runEnd;
             }
         }
         return bmp;
@@ -412,8 +412,14 @@ public final class QrEngine {
         return interleaved;
     }
 
+    private static final byte[][] RS_GEN_CACHE = new byte[69][];
+
     /** Builds generator polynomial coefficients (excluding leading x^deg term). */
     static byte[] reedSolomonGenerator(int degree) {
+        if (degree > 0 && degree < RS_GEN_CACHE.length) {
+            byte[] cached = RS_GEN_CACHE[degree];
+            if (cached != null) return cached;
+        }
         byte[] result = new byte[degree];
         result[degree - 1] = 1;
         int root = 1;
@@ -427,6 +433,9 @@ public final class QrEngine {
             }
             root = gfMul(root, 2);
         }
+        if (degree > 0 && degree < RS_GEN_CACHE.length) {
+            RS_GEN_CACHE[degree] = result;
+        }
         return result;
     }
 
@@ -434,13 +443,20 @@ public final class QrEngine {
     static byte[] reedSolomonRemainder(byte[] data, byte[] generator) {
         int ecLen = generator.length;
         byte[] rem = new byte[ecLen];
-        for (byte b : data) {
-            int factor = (b & 0xFF) ^ (rem[0] & 0xFF);
-            System.arraycopy(rem, 1, rem, 0, ecLen - 1);
+        int[] genLog = new int[ecLen];
+        for (int j = 0; j < ecLen; j++) {
+            int g = generator[j] & 0xFF;
+            genLog[j] = g == 0 ? -1 : GF_LOG[g];
+        }
+        for (int idx = 0; idx < data.length; idx++) {
+            int factor = (data[idx] & 0xFF) ^ (rem[0] & 0xFF);
+            for (int j = 0; j < ecLen - 1; j++) rem[j] = rem[j + 1];
             rem[ecLen - 1] = 0;
             if (factor != 0) {
+                int logF = GF_LOG[factor];
                 for (int j = 0; j < ecLen; j++) {
-                    rem[j] = (byte) ((rem[j] & 0xFF) ^ gfMul(generator[j] & 0xFF, factor));
+                    int lg = genLog[j];
+                    if (lg >= 0) rem[j] = (byte) ((rem[j] & 0xFF) ^ GF_EXP[lg + logF]);
                 }
             }
         }
@@ -627,24 +643,36 @@ public final class QrEngine {
     }
 
     /** ISO/IEC 18004 Section 7.8.3.1 standard four-rule mask penalty score. */
-    private static int computePenalty(boolean[][] m) {
+    private static int computePenalty(boolean[][] m, int[] runHist) {
         int n = m.length;
         int penalty = 0;
+        int dark = 0;
 
-        // Rule 1 & Rule 3 across rows
+        // Rule 1, Rule 3 (rows), Rule 2 (2x2 blocks), and Rule 4 (dark count) in one cache-friendly pass
         for (int r = 0; r < n; r++) {
-            boolean runColor = m[r][0];
+            boolean[] row = m[r];
+            boolean[] nextRow = (r + 1 < n) ? m[r + 1] : null;
+            boolean runColor = row[0];
+            if (runColor) dark++;
             int runLen = 1;
-            int[] runHist = new int[7];
+            runHist[0] = runHist[1] = runHist[2] = runHist[3] = runHist[4] = runHist[5] = runHist[6] = 0;
             for (int c = 1; c < n; c++) {
-                if (m[r][c] == runColor) {
+                boolean cur = row[c];
+                if (cur) dark++;
+                if (cur == runColor) {
                     runLen++;
                     if (runLen == 5) penalty += 3;
                     else if (runLen > 5) penalty += 1;
                 } else {
                     penalty += countFinderPatternPenalty(runHist, runLen, runColor);
-                    runColor = m[r][c];
+                    runColor = cur;
                     runLen = 1;
+                }
+                if (nextRow != null) {
+                    boolean prev = row[c - 1];
+                    if (prev == cur && prev == nextRow[c - 1] && prev == nextRow[c]) {
+                        penalty += 3;
+                    }
                 }
             }
             penalty += countFinderPatternPenaltyEnd(runHist, runLen, runColor);
@@ -654,38 +682,22 @@ public final class QrEngine {
         for (int c = 0; c < n; c++) {
             boolean runColor = m[0][c];
             int runLen = 1;
-            int[] runHist = new int[7];
+            runHist[0] = runHist[1] = runHist[2] = runHist[3] = runHist[4] = runHist[5] = runHist[6] = 0;
             for (int r = 1; r < n; r++) {
-                if (m[r][c] == runColor) {
+                boolean cur = m[r][c];
+                if (cur == runColor) {
                     runLen++;
                     if (runLen == 5) penalty += 3;
                     else if (runLen > 5) penalty += 1;
                 } else {
                     penalty += countFinderPatternPenalty(runHist, runLen, runColor);
-                    runColor = m[r][c];
+                    runColor = cur;
                     runLen = 1;
                 }
             }
             penalty += countFinderPatternPenaltyEnd(runHist, runLen, runColor);
         }
 
-        // Rule 2: 2x2 blocks of same color
-        for (int r = 0; r < n - 1; r++) {
-            for (int c = 0; c < n - 1; c++) {
-                boolean v = m[r][c];
-                if (v == m[r][c + 1] && v == m[r + 1][c] && v == m[r + 1][c + 1]) {
-                    penalty += 3;
-                }
-            }
-        }
-
-        // Rule 4: balance of dark and light modules
-        int dark = 0;
-        for (int r = 0; r < n; r++) {
-            for (int c = 0; c < n; c++) {
-                if (m[r][c]) dark++;
-            }
-        }
         int total = n * n;
         int k = (Math.abs(dark * 20 - total * 10) + total - 1) / total - 1;
         if (k > 0) penalty += k * 10;
@@ -716,7 +728,12 @@ public final class QrEngine {
     }
 
     private static void pushHistory(int[] hist, int len) {
-        System.arraycopy(hist, 0, hist, 1, hist.length - 1);
+        hist[6] = hist[5];
+        hist[5] = hist[4];
+        hist[4] = hist[3];
+        hist[3] = hist[2];
+        hist[2] = hist[1];
+        hist[1] = hist[0];
         hist[0] = len;
     }
 
@@ -729,12 +746,10 @@ public final class QrEngine {
         return h[0] >= 4 * n || h[6] >= 4 * n;
     }
 
-    private static boolean[][] copyMatrix(boolean[][] src) {
+    private static void copyMatrixInto(boolean[][] src, boolean[][] dst) {
         int n = src.length;
-        boolean[][] copy = new boolean[n][n];
         for (int r = 0; r < n; r++) {
-            System.arraycopy(src[r], 0, copy[r], 0, n);
+            System.arraycopy(src[r], 0, dst[r], 0, n);
         }
-        return copy;
     }
 }

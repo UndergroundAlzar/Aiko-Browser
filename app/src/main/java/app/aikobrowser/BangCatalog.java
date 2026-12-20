@@ -55,7 +55,8 @@ public final class BangCatalog {
     }
 
     public enum SlashCmd {
-        BABEL, DEVTOOLS, GALLERY, LONGSHOT, QR, BACKUP, UNLOCK, DARK, CLEAN, SETTINGS
+        BABEL, DEVTOOLS, GALLERY, LONGSHOT, QR, BACKUP, UNLOCK, DARK, CLEAN, SETTINGS,
+        CMD, SESSIONS, TELEMETRY, MARKDOWN, TOC, FOCUS, NO_IMAGES
     }
 
     private static final List<Entry> BUILTINS = Collections.unmodifiableList(Arrays.asList(
@@ -290,6 +291,36 @@ public final class BangCatalog {
             case "config":
             case "设置":
                 return SlashCmd.SETTINGS;
+            case "cmd":
+            case "p":
+            case "palette":
+            case "命令":
+                return SlashCmd.CMD;
+            case "ws":
+            case "sessions":
+            case "session":
+            case "工作区":
+                return SlashCmd.SESSIONS;
+            case "perf":
+            case "stats":
+            case "telemetry":
+            case "态势":
+                return SlashCmd.TELEMETRY;
+            case "md":
+            case "markdown":
+                return SlashCmd.MARKDOWN;
+            case "toc":
+            case "outline":
+            case "目录":
+                return SlashCmd.TOC;
+            case "focus":
+            case "zen":
+            case "专注":
+                return SlashCmd.FOCUS;
+            case "noimg":
+            case "noimage":
+            case "无图":
+                return SlashCmd.NO_IMAGES;
             default:
                 return null;
         }
@@ -308,6 +339,13 @@ public final class BangCatalog {
             case DARK: return "/dark · 切换网页深色 / 护眼";
             case CLEAN: return "/clean · 清理浏览痕迹";
             case SETTINGS: return "/settings · 主页与导航设置";
+            case CMD: return "/cmd · 全能极速命令面板";
+            case SESSIONS: return "/ws · 标签会话工作区快照";
+            case TELEMETRY: return "/perf · Hyperion 实时态势舱与跑分";
+            case MARKDOWN: return "/md · 一键提取整页 Markdown";
+            case TOC: return "/toc · 页面章节目录大纲与阅读时长";
+            case FOCUS: return "/focus · 禅意专注防干扰模式";
+            case NO_IMAGES: return "/noimg · 极速省流无图模式";
             default: return "";
         }
     }

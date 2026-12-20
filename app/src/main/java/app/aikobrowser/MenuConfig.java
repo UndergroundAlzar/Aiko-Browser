@@ -46,7 +46,13 @@ public final class MenuConfig {
         THEME_STUDIO("theme_studio", "外观主题", "17款高级色 / 调色台", BrowserIcon.Kind.PALETTE, false),
         CUSTOM_HOME("custom_home", "主页与定制", "iTab / 底栏 / 护眼字体", BrowserIcon.Kind.SUN_MOON, false),
         BACKUP("backup", "备份与恢复", "一键 .aiko 全量迁移", BrowserIcon.Kind.BACKUP, false),
-        CLEAN_CACHE("clean_cache", "极速清理", "清缓存不掉登录态", BrowserIcon.Kind.TRASH, false);
+        CLEAN_CACHE("clean_cache", "极速清理", "清缓存不掉登录态", BrowserIcon.Kind.TRASH, false),
+        COMMAND_PALETTE("command_palette", "命令面板", "全能模糊搜索 /cmd", BrowserIcon.Kind.FLASH_CMD, false),
+        SESSION_VAULT("session_vault", "会话工作区", "标签快照一键保存/恢复", BrowserIcon.Kind.TABS, false),
+        TELEMETRY_HUD("telemetry_hud", "Hyperion 态势", "拦截统计 / 本机跑分", BrowserIcon.Kind.SPEED, false),
+        PAGE_DIGEST("page_digest", "目录与 MD", "章节导航 / 提纯 Markdown", BrowserIcon.Kind.COPY, true),
+        ZEN_FOCUS("zen_focus", "禅意专注", "隐藏悬浮与推荐干扰", BrowserIcon.Kind.SHIELD, true),
+        NO_IMAGE_MODE("no_image_mode", "省流无图", "全局极速文本模式", BrowserIcon.Kind.IMAGE, false);
 
         public final String id;
         public final String label;

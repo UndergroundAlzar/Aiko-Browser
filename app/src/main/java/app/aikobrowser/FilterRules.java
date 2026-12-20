@@ -13,17 +13,20 @@ final class FilterRules {
     static final FilterRules EMPTY = new FilterRules();
     private static final int BINARY_MAGIC = 0x41494B46; // "AIKF"
     private static final int BINARY_END = 0x464B4941;   // "FKIA"
-    private static final int BINARY_VERSION = 1;
+    private static final int BINARY_VERSION = 2;
     private static final int MAX_BINARY_ITEMS = 600_000;
     private static final int MAX_EVIDENCE_BYTES = 24 * 1024 * 1024;
+    private static final int MAX_BINARY_BLOB_BYTES = 64 * 1024 * 1024;
     private static final int MAX_RULE_LINE_CHARS = 32_768;
     private static final int MAX_UNIQUE_LINES = 450_000;
+    private static final int FRAGMENT_SCAN_LIMIT = 4096;
 
     private static final int FLAG_ALLOW = 1 << 16;
     private static final int FLAG_COSMETIC_ONLY = 1 << 17;
     private static final int FLAG_ANCHORED = 1 << 18;
     private static final int FLAG_PARTY_3P = 1 << 19;
     private static final int FLAG_PARTY_1P = 1 << 20;
+    private static final int FLAG_PORT_ANCHORED = 1 << 31;
     private static final int PARTY_MASK = FLAG_PARTY_3P | FLAG_PARTY_1P;
     private static final int CHECK_MASK = 0xFFFF | PARTY_MASK;
     private static final int KEY_END_SHIFT = 21;
@@ -36,12 +39,52 @@ final class FilterRules {
             gram5(".aspx"), gram5("ts.js"), gram5("ck.js"), gram5("ad.js"), gram5("/ads/"),
             gram5("s.php"), gram5("ag.js"), gram5("nt.js"), gram5("at.js"), gram5(".cgi?")
     };
+    private static final long[] BOILERPLATE_SET = buildBoilerplateSet();
+    private static final int BOILERPLATE_MASK = BOILERPLATE_SET.length - 1;
+    private static final int SITE_KEY_CACHE_MASK = 1023;
+    private static final int CSS_CACHE_MASK = 255;
+    private static final int PAGE_CSS_CACHE_MASK = 255;
+    private static final int DECISION_SET_MASK = 511;
+
+    private static final class SiteKeyEntry {
+        final String host, key;
+        SiteKeyEntry(String host, String key) { this.host = host; this.key = key; }
+    }
+
+    private static final class CssSlot {
+        final String host, css;
+        CssSlot(String host, String css) { this.host = host; this.css = css; }
+    }
+
+    private static final class PageCssSlot {
+        final String host, url, css;
+        PageCssSlot(String host, String url, String css) { this.host = host; this.url = url; this.css = css; }
+    }
+
+    private static final class DecisionSlot {
+        final String topHost, topKey, host, url, fetchSite;
+        final int type;
+        final Rule result;
+        DecisionSlot(String topHost, String topKey, String host, String url, int type, String fetchSite, Rule result) {
+            this.topHost = topHost;
+            this.topKey = topKey;
+            this.host = host;
+            this.url = url;
+            this.type = type;
+            this.fetchSite = fetchSite;
+            this.result = result;
+        }
+    }
 
     private final HostTable hosts, pageExceptions, cosmetics;
     private final FragmentIndex blockFragments, allowFragments;
     private final StringSet exactSuffixes, wildcardSuffixes, exceptionSuffixes;
     private final byte[] evidence;
     final int networkCount, cosmeticCount, skipped;
+    private final SiteKeyEntry[] siteKeyCache;
+    private final CssSlot[] cssCache;
+    private final PageCssSlot[] pageCssCache;
+    private final DecisionSlot[] decisionCache;
 
     private FilterRules() {
         hosts = HostTable.EMPTY;
@@ -56,6 +99,10 @@ final class FilterRules {
         networkCount = 0;
         cosmeticCount = 0;
         skipped = 0;
+        siteKeyCache = null;
+        cssCache = null;
+        pageCssCache = null;
+        decisionCache = null;
     }
 
     private FilterRules(HostTable hosts, HostTable pageExceptions, HostTable cosmetics,
@@ -74,9 +121,31 @@ final class FilterRules {
         this.networkCount = networkCount;
         this.cosmeticCount = cosmeticCount;
         this.skipped = skipped;
+        this.siteKeyCache = new SiteKeyEntry[SITE_KEY_CACHE_MASK + 1];
+        this.cssCache = cosmetics.isEmpty() ? null : new CssSlot[CSS_CACHE_MASK + 1];
+        this.pageCssCache = cosmetics.isEmpty() ? null : new PageCssSlot[PAGE_CSS_CACHE_MASK + 1];
+        this.decisionCache = (hosts.isEmpty() && blockFragments.isEmpty()) ? null : new DecisionSlot[(DECISION_SET_MASK + 1) << 1];
     }
 
     String siteKey(String host) {
+        if (host == null) return null;
+        SiteKeyEntry[] cache = siteKeyCache;
+        int slot = 0;
+        if (cache != null) {
+            slot = mix32(host.hashCode()) & SITE_KEY_CACHE_MASK;
+            SiteKeyEntry hit = cache[slot];
+            if (hit != null && (hit.host == host || hit.host.equals(host))) {
+                return hit.key;
+            }
+        }
+        String computed = computeSiteKeyUncached(host);
+        if (cache != null && computed != null) {
+            cache[slot] = new SiteKeyEntry(host, computed);
+        }
+        return computed;
+    }
+
+    String computeSiteKeyUncached(String host) {
         if (host == null || host.indexOf(':') >= 0 || numericHost(host)) return host;
         int current = 0, previous = 0, registrable = 0;
         boolean found = false;
@@ -199,10 +268,27 @@ final class FilterRules {
 
     Rule blockingRule(String topHost, String topKey, String host, String url, int type, String fetchSite) {
         if (topHost == null || host == null || url == null) return null;
-        int urlLen = url.length();
-        if (urlLen > 4096) return null;
 
-        // -1 = lazy unknown, 0 = first-party, 1 = third-party
+        DecisionSlot[] cache = decisionCache;
+        int base = 0;
+        if (cache != null) {
+            int h = url.hashCode() ^ (topHost.hashCode() * 31) ^ (type << 16);
+            base = ((h ^ (h >>> 11)) & DECISION_SET_MASK) << 1;
+            DecisionSlot s0 = cache[base];
+            if (s0 != null && s0.type == type
+                    && ((s0.url == url && s0.host == host && s0.topHost == topHost && s0.fetchSite == fetchSite && s0.topKey == topKey)
+                    || (s0.url.equals(url) && s0.host.equals(host) && s0.topHost.equals(topHost)
+                        && Objects.equals(s0.fetchSite, fetchSite) && Objects.equals(s0.topKey, topKey)))) {
+                return s0.result;
+            }
+            DecisionSlot s1 = cache[base + 1];
+            if (s1 != null && s1.type == type
+                    && ((s1.url == url && s1.host == host && s1.topHost == topHost && s1.fetchSite == fetchSite && s1.topKey == topKey)
+                    || (s1.url.equals(url) && s1.host.equals(host) && s1.topHost.equals(topHost)
+                        && Objects.equals(s1.fetchSite, fetchSite) && Objects.equals(s1.topKey, topKey)))) {
+                return s1.result;
+            }
+        }
         int thirdState;
         if (fetchSite != null) {
             if ("cross-site".equals(fetchSite)) thirdState = 1;
@@ -211,8 +297,37 @@ final class FilterRules {
         } else {
             thirdState = host.equals(topHost) ? 0 : -1;
         }
+        Rule result = blockingRuleUncachedInternal(topHost, topKey, host, url, type, thirdState);
+        if (cache != null && url.length() <= 1024) {
+            DecisionSlot entry = new DecisionSlot(topHost, topKey, host, url, type, fetchSite, result);
+            if (cache[base] == null) cache[base] = entry;
+            else if (cache[base + 1] == null) cache[base + 1] = entry;
+            else {
+                cache[base + 1] = cache[base];
+                cache[base] = entry;
+            }
+        }
+        return result;
+    }
 
+    Rule blockingRuleUncached(String topHost, String topKey, String host, String url, int type, String fetchSite) {
+        if (topHost == null || host == null || url == null) return null;
+        int thirdState;
+        if (fetchSite != null) {
+            if ("cross-site".equals(fetchSite)) thirdState = 1;
+            else if ("same-site".equals(fetchSite) || "same-origin".equals(fetchSite)) thirdState = 0;
+            else thirdState = host.equals(topHost) ? 0 : -1;
+        } else {
+            thirdState = host.equals(topHost) ? 0 : -1;
+        }
+        return blockingRuleUncachedInternal(topHost, topKey, host, url, type, thirdState);
+    }
+
+    private Rule blockingRuleUncachedInternal(String topHost, String topKey, String host, String url,
+                                              int type, int thirdState) {
+        int urlLen = url.length();
         int pathStart = -1;
+        int portStart = -1;
         Rule blocked = null;
 
         // 1. Host-anchored rules (zero-alloc suffix walk, skipping single-label TLDs)
@@ -229,8 +344,17 @@ final class FilterRules {
                             if (rule.needsParty() && thirdState < 0) {
                                 thirdState = Objects.equals(topKey, siteKey(host)) ? 0 : 1;
                             }
-                            if (rule.pattern != null && pathStart < 0) pathStart = anchoredOffset(url);
-                            if (rule.appliesHost(topHost, url, pathStart, urlLen, thirdState == 1, type)) {
+                            int anchorPos = -1;
+                            if (rule.pattern != null) {
+                                if (rule.isPortAnchored()) {
+                                    if (portStart < 0) portStart = anchoredPortOffset(url);
+                                    anchorPos = portStart;
+                                } else {
+                                    if (pathStart < 0) pathStart = anchoredOffset(url);
+                                    anchorPos = pathStart;
+                                }
+                            }
+                            if (rule.appliesHost(topHost, url, anchorPos, urlLen, thirdState == 1, type)) {
                                 if (allow) return null;
                                 blocked = rule;
                             }
@@ -244,8 +368,17 @@ final class FilterRules {
                             if (rule.needsParty() && thirdState < 0) {
                                 thirdState = Objects.equals(topKey, siteKey(host)) ? 0 : 1;
                             }
-                            if (rule.pattern != null && pathStart < 0) pathStart = anchoredOffset(url);
-                            if (rule.appliesHost(topHost, url, pathStart, urlLen, thirdState == 1, type)) {
+                            int anchorPos = -1;
+                            if (rule.pattern != null) {
+                                if (rule.isPortAnchored()) {
+                                    if (portStart < 0) portStart = anchoredPortOffset(url);
+                                    anchorPos = portStart;
+                                } else {
+                                    if (pathStart < 0) pathStart = anchoredOffset(url);
+                                    anchorPos = pathStart;
+                                }
+                            }
+                            if (rule.appliesHost(topHost, url, anchorPos, urlLen, thirdState == 1, type)) {
                                 if (allow) return null;
                                 blocked = rule;
                             }
@@ -256,20 +389,27 @@ final class FilterRules {
             }
         }
 
-        // 2. Fragment block rules (only scanned if not already blocked by hosts)
-        if (blocked == null && !blockFragments.isEmpty() && urlLen >= 5) {
+        int scanLen = Math.min(urlLen, FRAGMENT_SCAN_LIMIT);
+        // 2. Fragment block rules (only scanned if not already blocked by hosts; bounded for DoS safety)
+        if (blocked == null && !blockFragments.isEmpty() && scanLen >= 5) {
+            FragmentIndex idx = blockFragments;
+            long[] bloom = idx.bloom;
+            int bMask = idx.bloomWordMask;
             long code = 0;
-            for (int i = 0; i < urlLen; i++) {
+            for (int i = 0; i < scanLen; i++) {
                 code = step(code, url.charAt(i));
                 if (i < 4) continue;
-                Object bucket = blockFragments.get(code);
+                long mixed = mix64(code);
+                long check = (1L << (int) (mixed >>> 16)) | (1L << (int) (mixed >>> 22));
+                if ((bloom[(int) mixed & bMask] & check) != check) continue;
+                Object bucket = idx.getAfterBloom(code, mixed);
                 if (bucket == null) continue;
                 if (bucket instanceof Rule) {
                     Rule rule = (Rule) bucket;
                     if (rule.needsParty() && thirdState < 0) {
                         thirdState = Objects.equals(topKey, siteKey(host)) ? 0 : 1;
                     }
-                    if (rule.appliesFragment(topHost, url, urlLen, i, thirdState == 1, type)) {
+                    if (rule.appliesFragment(topHost, url, scanLen, i, thirdState == 1, type)) {
                         blocked = rule;
                         break;
                     }
@@ -280,7 +420,7 @@ final class FilterRules {
                         if (rule.needsParty() && thirdState < 0) {
                             thirdState = Objects.equals(topKey, siteKey(host)) ? 0 : 1;
                         }
-                        if (rule.appliesFragment(topHost, url, urlLen, i, thirdState == 1, type)) {
+                        if (rule.appliesFragment(topHost, url, scanLen, i, thirdState == 1, type)) {
                             blocked = rule;
                             break;
                         }
@@ -291,19 +431,25 @@ final class FilterRules {
         }
 
         // 3. Fragment allow rules (only scanned when a block rule matched!)
-        if (blocked != null && !allowFragments.isEmpty() && urlLen >= 5) {
+        if (blocked != null && !allowFragments.isEmpty() && scanLen >= 5) {
+            FragmentIndex idx = allowFragments;
+            long[] bloom = idx.bloom;
+            int bMask = idx.bloomWordMask;
             long code = 0;
-            for (int i = 0; i < urlLen; i++) {
+            for (int i = 0; i < scanLen; i++) {
                 code = step(code, url.charAt(i));
                 if (i < 4) continue;
-                Object bucket = allowFragments.get(code);
+                long mixed = mix64(code);
+                long check = (1L << (int) (mixed >>> 16)) | (1L << (int) (mixed >>> 22));
+                if ((bloom[(int) mixed & bMask] & check) != check) continue;
+                Object bucket = idx.getAfterBloom(code, mixed);
                 if (bucket == null) continue;
                 if (bucket instanceof Rule) {
                     Rule rule = (Rule) bucket;
                     if (rule.needsParty() && thirdState < 0) {
                         thirdState = Objects.equals(topKey, siteKey(host)) ? 0 : 1;
                     }
-                    if (rule.appliesFragment(topHost, url, urlLen, i, thirdState == 1, type)) {
+                    if (rule.appliesFragment(topHost, url, scanLen, i, thirdState == 1, type)) {
                         return null;
                     }
                 } else {
@@ -313,7 +459,7 @@ final class FilterRules {
                         if (rule.needsParty() && thirdState < 0) {
                             thirdState = Objects.equals(topKey, siteKey(host)) ? 0 : 1;
                         }
-                        if (rule.appliesFragment(topHost, url, urlLen, i, thirdState == 1, type)) {
+                        if (rule.appliesFragment(topHost, url, scanLen, i, thirdState == 1, type)) {
                             return null;
                         }
                     }
@@ -330,11 +476,41 @@ final class FilterRules {
     }
 
     String css(String host, String url) {
-        if (host == null || exceptsPage(host, url, true)) return "";
-        return cssForSiteOnly(host);
+        if (host == null || cosmetics.isEmpty()) return "";
+        PageCssSlot[] cache = pageCssCache;
+        int slot = 0;
+        if (cache != null && url != null) {
+            int h = host.hashCode() * 31 + url.hashCode();
+            slot = mix32(h) & PAGE_CSS_CACHE_MASK;
+            PageCssSlot hit = cache[slot];
+            if (hit != null
+                    && (hit.host == host || hit.host.equals(host))
+                    && (hit.url == url || hit.url.equals(url))) {
+                return hit.css;
+            }
+        }
+        String result = exceptsPage(host, url, true) ? "" : cssForSiteOnly(host);
+        if (cache != null && url != null && url.length() <= 1024) {
+            cache[slot] = new PageCssSlot(host, url, result);
+        }
+        return result;
     }
 
     String cssForSiteOnly(String host) {
+        if (host == null || cosmetics.isEmpty()) return "";
+        CssSlot[] cache = cssCache;
+        int cacheSlot = 0;
+        if (cache != null) {
+            cacheSlot = mix32(host.hashCode()) & CSS_CACHE_MASK;
+            CssSlot hit = cache[cacheSlot];
+            if (hit != null && (hit.host == host || hit.host.equals(host))) return hit.css;
+        }
+        String computed = computeCssForSiteUncached(host);
+        if (cache != null) cache[cacheSlot] = new CssSlot(host, computed);
+        return computed;
+    }
+
+    String computeCssForSiteUncached(String host) {
         if (host == null || cosmetics.isEmpty()) return "";
         Set<String> hide = null;
         Set<String> allow = null;
@@ -383,10 +559,29 @@ final class FilterRules {
         return rules.toString();
     }
 
-    // --- Binary serialization for fingerprinted cold-start cache ---
+    // --- Hyperion v2 Flat Binary Cache (single-buffer cursor, zero-copy ASCII strings, scope dedup) ---
 
     void writeBinary(DataOutputStream out) throws IOException {
-        byte[] scratch = new byte[4096];
+        BinWriter w = new BinWriter(Math.max(4096, (networkCount + cosmeticCount) * 22));
+
+        ArrayList<String> sourceList = new ArrayList<>(8);
+        Map<String, Integer> sourceIds = new HashMap<>(16);
+        collectSources(hosts, sourceList, sourceIds);
+        collectSources(pageExceptions, sourceList, sourceIds);
+        collectSources(blockFragments, sourceList, sourceIds);
+        collectSources(allowFragments, sourceList, sourceIds);
+        w.writeVarInt(sourceList.size());
+        for (int i = 0; i < sourceList.size(); i++) w.writeStr(sourceList.get(i));
+
+        writeStringSetV2(w, exactSuffixes);
+        writeStringSetV2(w, wildcardSuffixes);
+        writeStringSetV2(w, exceptionSuffixes);
+        writeRuleHostTableV2(w, hosts, sourceIds);
+        writeRuleHostTableV2(w, pageExceptions, sourceIds);
+        writeFragmentIndexV2(w, blockFragments, sourceIds);
+        writeFragmentIndexV2(w, allowFragments, sourceIds);
+        writeCosmeticHostTableV2(w, cosmetics);
+
         out.writeInt(BINARY_MAGIC);
         out.writeInt(BINARY_VERSION);
         out.writeInt(networkCount);
@@ -394,27 +589,8 @@ final class FilterRules {
         out.writeInt(skipped);
         out.writeInt(evidence.length);
         out.write(evidence);
-
-        // Collect unique source strings for compact storage
-        ArrayList<String> sourceList = new ArrayList<>(8);
-        Map<String, Integer> sourceIds = new HashMap<>(16);
-        collectSources(hosts, sourceList, sourceIds);
-        collectSources(pageExceptions, sourceList, sourceIds);
-        collectSources(blockFragments, sourceList, sourceIds);
-        collectSources(allowFragments, sourceList, sourceIds);
-        out.writeInt(sourceList.size());
-        for (int i = 0; i < sourceList.size(); i++) {
-            writeUtf(out, sourceList.get(i), scratch);
-        }
-
-        writeStringSet(out, exactSuffixes, scratch);
-        writeStringSet(out, wildcardSuffixes, scratch);
-        writeStringSet(out, exceptionSuffixes, scratch);
-        writeRuleHostTable(out, hosts, sourceIds, scratch);
-        writeRuleHostTable(out, pageExceptions, sourceIds, scratch);
-        writeFragmentIndex(out, blockFragments, sourceIds, scratch);
-        writeFragmentIndex(out, allowFragments, sourceIds, scratch);
-        writeCosmeticHostTable(out, cosmetics, scratch);
+        out.writeInt(w.len);
+        out.write(w.buf, 0, w.len);
         out.writeInt(BINARY_END);
     }
 
@@ -422,7 +598,6 @@ final class FilterRules {
         if (in.readInt() != BINARY_MAGIC || in.readInt() != BINARY_VERSION) {
             throw new IOException("Incompatible filter cache");
         }
-        byte[] scratch = new byte[4096];
         int networkCount = in.readInt();
         int cosmeticCount = in.readInt();
         int skipped = in.readInt();
@@ -430,21 +605,28 @@ final class FilterRules {
         if (evLen < 0 || evLen > MAX_EVIDENCE_BYTES) throw new IOException("Invalid evidence size");
         byte[] evidence = new byte[evLen];
         in.readFully(evidence);
+        int blobLen = in.readInt();
+        if (blobLen < 8 || blobLen > MAX_BINARY_BLOB_BYTES) throw new IOException("Invalid filter cache size");
+        byte[] blob = new byte[blobLen];
+        in.readFully(blob);
+        if (in.readInt() != BINARY_END) throw new IOException("Truncated filter cache");
 
-        int srcCount = in.readInt();
+        BinReader r = new BinReader(blob);
+
+        int srcCount = r.readVarInt();
         if (srcCount < 0 || srcCount > 1024) throw new IOException("Invalid source pool");
         String[] sources = new String[srcCount];
-        for (int i = 0; i < srcCount; i++) sources[i] = readUtf(in, scratch);
+        for (int i = 0; i < srcCount; i++) sources[i] = r.readStr();
 
-        StringSet exact = readStringSet(in, scratch);
-        StringSet wild = readStringSet(in, scratch);
-        StringSet exc = readStringSet(in, scratch);
-        HostTable hosts = readRuleHostTable(in, sources, evLen, scratch);
-        HostTable pageExceptions = readRuleHostTable(in, sources, evLen, scratch);
-        FragmentIndex blockFragments = readFragmentIndex(in, sources, evLen, scratch);
-        FragmentIndex allowFragments = readFragmentIndex(in, sources, evLen, scratch);
-        HostTable cosmetics = readCosmeticHostTable(in, scratch);
-        if (in.readInt() != BINARY_END) throw new IOException("Truncated filter cache");
+        StringSet exact = readStringSetV2(r);
+        StringSet wild = readStringSetV2(r);
+        StringSet exc = readStringSetV2(r);
+        HostTable hosts = readRuleHostTableV2(r, sources, evLen);
+        HostTable pageExceptions = readRuleHostTableV2(r, sources, evLen);
+        FragmentIndex blockFragments = readFragmentIndexV2(r, sources, evLen);
+        FragmentIndex allowFragments = readFragmentIndexV2(r, sources, evLen);
+        HostTable cosmetics = readCosmeticHostTableV2(r);
+        if (r.pos != blobLen) throw new IOException("Corrupt filter cache tail");
         return new FilterRules(hosts, pageExceptions, cosmetics, blockFragments, allowFragments,
                 exact, wild, exc, evidence, networkCount, cosmeticCount, skipped);
     }
@@ -482,130 +664,257 @@ final class FilterRules {
         }
     }
 
-    private static void writeVarInt(DataOutputStream out, int v) throws IOException {
-        // Unsigned varint for compact non-negative lengths
-        while ((v & ~0x7F) != 0) {
-            out.writeByte((v & 0x7F) | 0x80);
-            v >>>= 7;
-        }
-        out.writeByte(v);
-    }
+    private static final class BinWriter {
+        byte[] buf;
+        int len;
 
-    private static int readVarInt(DataInputStream in) throws IOException {
-        int result = 0, shift = 0;
-        for (int i = 0; i < 5; i++) {
-            int b = in.readUnsignedByte();
-            result |= (b & 0x7F) << shift;
-            if ((b & 0x80) == 0) return result;
-            shift += 7;
+        BinWriter(int initialCap) {
+            buf = new byte[Math.max(256, initialCap)];
         }
-        throw new IOException("Corrupt varint");
-    }
 
-    private static void writeUtf(DataOutputStream out, String s, byte[] scratch) throws IOException {
-        if (s == null) {
-            writeVarInt(out, 0);
-            return;
+        private void ensure(int extra) {
+            int need = len + extra;
+            if (need <= buf.length) return;
+            int next = buf.length;
+            while (next < need) next = next < (1 << 21) ? next << 1 : next + (next >>> 1);
+            buf = Arrays.copyOf(buf, next);
         }
-        int n = s.length();
-        if (n <= scratch.length) {
-            boolean ascii = true;
-            for (int i = 0; i < n; i++) {
-                char c = s.charAt(i);
-                if (c >= 0x80) { ascii = false; break; }
-                scratch[i] = (byte) c;
+
+        void writeByte(int v) {
+            ensure(1);
+            buf[len++] = (byte) v;
+        }
+
+        void writeInt(int v) {
+            ensure(4);
+            int p = len;
+            buf[p] = (byte) (v >>> 24);
+            buf[p + 1] = (byte) (v >>> 16);
+            buf[p + 2] = (byte) (v >>> 8);
+            buf[p + 3] = (byte) v;
+            len = p + 4;
+        }
+
+        void writeLong(long v) {
+            ensure(8);
+            int p = len;
+            buf[p] = (byte) (v >>> 56);
+            buf[p + 1] = (byte) (v >>> 48);
+            buf[p + 2] = (byte) (v >>> 40);
+            buf[p + 3] = (byte) (v >>> 32);
+            buf[p + 4] = (byte) (v >>> 24);
+            buf[p + 5] = (byte) (v >>> 16);
+            buf[p + 6] = (byte) (v >>> 8);
+            buf[p + 7] = (byte) v;
+            len = p + 8;
+        }
+
+        void writeBytes(byte[] src, int off, int count) {
+            if (count <= 0) return;
+            ensure(count);
+            System.arraycopy(src, off, buf, len, count);
+            len += count;
+        }
+
+        void writeVarInt(int v) {
+            ensure(5);
+            int p = len;
+            while ((v & ~0x7F) != 0) {
+                buf[p++] = (byte) ((v & 0x7F) | 0x80);
+                v >>>= 7;
             }
-            if (ascii) {
-                writeVarInt(out, n + 1);
-                out.write(scratch, 0, n);
+            buf[p++] = (byte) v;
+            len = p;
+        }
+
+        // Encoding: 0 = null, (len<<1)|0 = ASCII (len bytes, >=1), (len<<1)|1 = UTF-8 (len bytes)
+        // Empty string encoded as 2 ((0<<1)|0 -> wait: 0=null, 1="", else ((byteLen+1)<<1) | utf8Flag)
+        void writeStr(String s) {
+            if (s == null) {
+                writeVarInt(0);
                 return;
             }
+            int n = s.length();
+            if (n == 0) {
+                writeVarInt(1);
+                return;
+            }
+            boolean ascii = true;
+            for (int i = 0; i < n; i++) {
+                if (s.charAt(i) >= 0x80) { ascii = false; break; }
+            }
+            if (ascii) {
+                writeVarInt((n + 1) << 1);
+                ensure(n);
+                int p = len;
+                byte[] b = buf;
+                for (int i = 0; i < n; i++) b[p++] = (byte) s.charAt(i);
+                len = p;
+            } else {
+                byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+                writeVarInt(((bytes.length + 1) << 1) | 1);
+                writeBytes(bytes, 0, bytes.length);
+            }
         }
-        byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
-        writeVarInt(out, bytes.length + 1);
-        out.write(bytes);
     }
 
-    private static String readUtf(DataInputStream in, byte[] scratch) throws IOException {
-        int raw = readVarInt(in);
-        if (raw == 0) return null;
-        int len = raw - 1;
-        if (len == 0) return "";
-        if (len > 262_144) throw new IOException("String too large");
-        if (len <= scratch.length) {
-            in.readFully(scratch, 0, len);
-            return new String(scratch, 0, len, StandardCharsets.UTF_8);
+    private static final class BinReader {
+        final byte[] buf;
+        int pos;
+
+        BinReader(byte[] buf) { this.buf = buf; }
+
+        private void check(int n) throws IOException {
+            if (n < 0 || pos + n > buf.length) throw new IOException("Truncated filter cache");
         }
-        byte[] bytes = new byte[len];
-        in.readFully(bytes);
-        return new String(bytes, StandardCharsets.UTF_8);
+
+        int readUnsignedByte() throws IOException {
+            check(1);
+            return buf[pos++] & 0xFF;
+        }
+
+        int readInt() throws IOException {
+            check(4);
+            int p = pos;
+            byte[] b = buf;
+            pos = p + 4;
+            return ((b[p] & 0xFF) << 24)
+                    | ((b[p + 1] & 0xFF) << 16)
+                    | ((b[p + 2] & 0xFF) << 8)
+                    | (b[p + 3] & 0xFF);
+        }
+
+        long readLong() throws IOException {
+            check(8);
+            int p = pos;
+            byte[] b = buf;
+            pos = p + 8;
+            return (((long) (b[p] & 0xFF)) << 56)
+                    | (((long) (b[p + 1] & 0xFF)) << 48)
+                    | (((long) (b[p + 2] & 0xFF)) << 40)
+                    | (((long) (b[p + 3] & 0xFF)) << 32)
+                    | (((long) (b[p + 4] & 0xFF)) << 24)
+                    | (((long) (b[p + 5] & 0xFF)) << 16)
+                    | (((long) (b[p + 6] & 0xFF)) << 8)
+                    | ((long) (b[p + 7] & 0xFF));
+        }
+
+        byte[] readBytes(int n) throws IOException {
+            check(n);
+            if (n == 0) return new byte[0];
+            byte[] out = Arrays.copyOfRange(buf, pos, pos + n);
+            pos += n;
+            return out;
+        }
+
+        int readVarInt() throws IOException {
+            int p = pos;
+            byte[] b = buf;
+            int lim = b.length;
+            if (p < lim) {
+                int v = b[p++];
+                if (v >= 0) { pos = p; return v; }
+                int result = v & 0x7F;
+                if (p < lim) {
+                    v = b[p++];
+                    if (v >= 0) { pos = p; return result | (v << 7); }
+                    result |= (v & 0x7F) << 7;
+                    int shift = 14;
+                    for (int i = 2; i < 5; i++) {
+                        if (p >= lim) throw new IOException("Truncated varint");
+                        v = b[p++];
+                        result |= (v & 0x7F) << shift;
+                        if (v >= 0) { pos = p; return result; }
+                        shift += 7;
+                    }
+                    throw new IOException("Corrupt varint");
+                }
+            }
+            throw new IOException("Truncated varint");
+        }
+
+        String readStr() throws IOException {
+            int tag = readVarInt();
+            if (tag == 0) return null;
+            if (tag == 1) return "";
+            boolean utf8 = (tag & 1) != 0;
+            int len = (tag >>> 1) - 1;
+            if (len < 0 || len > 262_144) throw new IOException("String too large");
+            check(len);
+            int p = pos;
+            pos = p + len;
+            return new String(buf, p, len, utf8 ? StandardCharsets.UTF_8 : StandardCharsets.ISO_8859_1);
+        }
     }
 
-    private static void writeStringSet(DataOutputStream out, StringSet set, byte[] scratch) throws IOException {
-        out.writeInt(set.size);
+    private static void writeStringSetV2(BinWriter w, StringSet set) {
+        w.writeVarInt(set.size);
         for (int i = 0; i < set.keys.length; i++) {
             String k = set.keys[i];
-            if (k != null) writeUtf(out, k, scratch);
+            if (k != null) w.writeStr(k);
         }
     }
 
-    private static StringSet readStringSet(DataInputStream in, byte[] scratch) throws IOException {
-        int count = in.readInt();
+    private static StringSet readStringSetV2(BinReader r) throws IOException {
+        int count = r.readVarInt();
         if (count < 0 || count > MAX_BINARY_ITEMS) throw new IOException("Invalid set size");
         if (count == 0) return StringSet.EMPTY;
         StringSet.Builder b = new StringSet.Builder(count);
-        for (int i = 0; i < count; i++) b.add(readUtf(in, scratch));
+        for (int i = 0; i < count; i++) {
+            String k = r.readStr();
+            if (k == null) throw new IOException("Null suffix key");
+            b.add(k);
+        }
         return b.build();
     }
 
-    private static void writeRule(DataOutputStream out, Rule r, Map<String, Integer> sourceIds, byte[] scratch)
-            throws IOException {
-        out.writeInt(r.mask);
-        writeVarInt(out, r.evidenceStart);
-        writeVarInt(out, r.evidenceEnd - r.evidenceStart);
+    private static void writeRuleV2(BinWriter w, Rule r, Map<String, Integer> sourceIds) {
+        w.writeInt(r.mask);
+        w.writeVarInt(r.evidenceStart);
+        w.writeVarInt(r.evidenceEnd - r.evidenceStart);
         Integer srcId = r.source == null ? null : sourceIds.get(r.source);
-        out.writeByte(srcId == null || srcId >= 255 ? 0xFF : srcId);
+        w.writeByte(srcId == null || srcId >= 255 ? 0xFF : srcId);
         if (r.pattern == null) {
-            out.writeByte(0);
+            w.writeByte(0);
         } else if (r.pattern instanceof String) {
-            out.writeByte(1);
-            writeUtf(out, (String) r.pattern, scratch);
+            w.writeByte(1);
+            w.writeStr((String) r.pattern);
         } else {
             GlobPattern gp = (GlobPattern) r.pattern;
-            out.writeByte(2);
-            out.writeByte((gp.anchorStart ? 1 : 0) | (gp.anchorEnd ? 2 : 0) | (gp.parts.length << 2));
-            for (int i = 0; i < gp.parts.length; i++) writeUtf(out, gp.parts[i], scratch);
+            w.writeByte(2);
+            w.writeByte((gp.anchorStart ? 1 : 0) | (gp.anchorEnd ? 2 : 0) | (gp.parts.length << 2));
+            for (int i = 0; i < gp.parts.length; i++) w.writeStr(gp.parts[i]);
         }
-        writeScope(out, r.scope, scratch);
+        writeScopeV2(w, r.scope);
     }
 
-    private static Rule readRule(DataInputStream in, String[] sources, int evidenceLen, byte[] scratch) throws IOException {
-        int mask = in.readInt();
-        int evStart = readVarInt(in);
-        int evLen = readVarInt(in);
+    private static Rule readRuleV2(BinReader r, String[] sources, int evidenceLen) throws IOException {
+        int mask = r.readInt();
+        int evStart = r.readVarInt();
+        int evLen = r.readVarInt();
         if (evStart < 0 || evLen < 0 || (long) evStart + evLen > evidenceLen) {
             throw new IOException("Invalid evidence span");
         }
         int evEnd = evStart + evLen;
-        int srcIdx = in.readUnsignedByte();
+        int srcIdx = r.readUnsignedByte();
         if (srcIdx != 0xFF && srcIdx >= sources.length) throw new IOException("Invalid source index");
         String source = srcIdx == 0xFF ? null : sources[srcIdx];
-        int patType = in.readByte();
+        int patType = r.readUnsignedByte();
         Object pattern;
         if (patType == 0) {
             pattern = null;
         } else if (patType == 1) {
-            pattern = readUtf(in, scratch);
+            pattern = r.readStr();
             if (pattern == null) throw new IOException("Missing literal pattern");
         } else if (patType == 2) {
-            int hdr = in.readByte() & 0xFF;
+            int hdr = r.readUnsignedByte();
             boolean aStart = (hdr & 1) != 0;
             boolean aEnd = (hdr & 2) != 0;
             int count = hdr >>> 2;
             if (count < 1 || count > 3) throw new IOException("Invalid glob parts");
             String[] parts = new String[count];
             for (int i = 0; i < count; i++) {
-                String p = readUtf(in, scratch);
+                String p = r.readStr();
                 if (p == null) throw new IOException("Missing glob part");
                 parts[i] = p;
             }
@@ -613,72 +922,77 @@ final class FilterRules {
         } else {
             throw new IOException("Invalid pattern type");
         }
-        Scope scope = readScope(in, scratch);
+        Scope scope = readScopeV2(r);
         return new Rule(pattern, scope, mask, source, evStart, evEnd);
     }
 
-    private static void writeScope(DataOutputStream out, Scope s, byte[] scratch) throws IOException {
+    private static void writeScopeV2(BinWriter w, Scope s) {
         if (s == Scope.ANY) {
-            out.writeByte(0);
+            w.writeByte(0);
             return;
         }
-        out.writeByte(1);
-        writeVarInt(out, s.include.length);
-        for (int i = 0; i < s.include.length; i++) writeUtf(out, s.include[i], scratch);
-        writeVarInt(out, s.exclude.length);
-        for (int i = 0; i < s.exclude.length; i++) writeUtf(out, s.exclude[i], scratch);
+        w.writeByte(1);
+        w.writeVarInt(s.include.length);
+        for (int i = 0; i < s.include.length; i++) w.writeStr(s.include[i]);
+        w.writeVarInt(s.exclude.length);
+        for (int i = 0; i < s.exclude.length; i++) w.writeStr(s.exclude[i]);
     }
 
-    private static Scope readScope(DataInputStream in, byte[] scratch) throws IOException {
-        int flag = in.readByte();
+    private static Scope readScopeV2(BinReader r) throws IOException {
+        int flag = r.readUnsignedByte();
         if (flag == 0) return Scope.ANY;
-        int incLen = readVarInt(in);
-        if (incLen > 4096) throw new IOException("Invalid scope include");
+        if (flag != 1) throw new IOException("Invalid scope flag");
+        int incLen = r.readVarInt();
+        if (incLen < 0 || incLen > 4096) throw new IOException("Invalid scope include");
         String[] inc = incLen == 0 ? Scope.EMPTY : new String[incLen];
-        for (int i = 0; i < incLen; i++) inc[i] = readUtf(in, scratch);
-        int excLen = readVarInt(in);
-        if (excLen > 4096) throw new IOException("Invalid scope exclude");
+        for (int i = 0; i < incLen; i++) {
+            inc[i] = r.readStr();
+            if (inc[i] == null) throw new IOException("Null scope include");
+        }
+        int excLen = r.readVarInt();
+        if (excLen < 0 || excLen > 4096) throw new IOException("Invalid scope exclude");
         String[] exc = excLen == 0 ? Scope.EMPTY : new String[excLen];
-        for (int i = 0; i < excLen; i++) exc[i] = readUtf(in, scratch);
+        for (int i = 0; i < excLen; i++) {
+            exc[i] = r.readStr();
+            if (exc[i] == null) throw new IOException("Null scope exclude");
+        }
         return new Scope(inc, exc);
     }
 
-    private static void writeRuleHostTable(DataOutputStream out, HostTable table,
-                                           Map<String, Integer> sourceIds, byte[] scratch) throws IOException {
-        out.writeInt(table.size);
+    private static void writeRuleHostTableV2(BinWriter w, HostTable table, Map<String, Integer> sourceIds) {
+        w.writeVarInt(table.size);
         for (int i = 0; i < table.keys.length; i++) {
             String k = table.keys[i];
             if (k == null) continue;
-            writeUtf(out, k, scratch);
+            w.writeStr(k);
             Object v = table.values[i];
             if (v instanceof Rule) {
-                writeVarInt(out, 1);
-                writeRule(out, (Rule) v, sourceIds, scratch);
+                w.writeVarInt(1);
+                writeRuleV2(w, (Rule) v, sourceIds);
             } else {
                 Rule[] arr = (Rule[]) v;
-                writeVarInt(out, arr.length);
-                for (int j = 0; j < arr.length; j++) writeRule(out, arr[j], sourceIds, scratch);
+                w.writeVarInt(arr.length);
+                for (int j = 0; j < arr.length; j++) writeRuleV2(w, arr[j], sourceIds);
             }
         }
     }
 
-    private static HostTable readRuleHostTable(DataInputStream in, String[] sources, int evidenceLen, byte[] scratch)
-            throws IOException {
-        int count = in.readInt();
+    private static HostTable readRuleHostTableV2(BinReader r, String[] sources, int evidenceLen) throws IOException {
+        int count = r.readVarInt();
         if (count < 0 || count > MAX_BINARY_ITEMS) throw new IOException("Invalid host table");
         if (count == 0) return HostTable.EMPTY;
         HostTable table = new HostTable(count);
         for (int i = 0; i < count; i++) {
-            String key = readUtf(in, scratch);
+            String key = r.readStr();
             if (key == null) throw new IOException("Missing host key");
-            int n = readVarInt(in);
+            int n = r.readVarInt();
             if (n < 1 || n > 65536) throw new IOException("Invalid bucket length");
             Object val;
             if (n == 1) {
-                val = readRule(in, sources, evidenceLen, scratch);
+                val = readRuleV2(r, sources, evidenceLen);
             } else {
                 Rule[] arr = new Rule[n];
-                for (int j = 0; j < n; j++) arr[j] = readRule(in, sources, evidenceLen, scratch);
+                for (int j = 0; j < n; j++) arr[j] = readRuleV2(r, sources, evidenceLen);
                 val = arr;
             }
             table.putDirect(key, val);
@@ -686,40 +1000,38 @@ final class FilterRules {
         return table;
     }
 
-    private static void writeFragmentIndex(DataOutputStream out, FragmentIndex idx,
-                                           Map<String, Integer> sourceIds, byte[] scratch) throws IOException {
-        out.writeInt(idx.size);
+    private static void writeFragmentIndexV2(BinWriter w, FragmentIndex idx, Map<String, Integer> sourceIds) {
+        w.writeVarInt(idx.size);
         for (int i = 0; i < idx.values.length; i++) {
             Object v = idx.values[i];
             if (v == null) continue;
-            out.writeLong(idx.keys[i]);
+            w.writeLong(idx.keys[i]);
             if (v instanceof Rule) {
-                writeVarInt(out, 1);
-                writeRule(out, (Rule) v, sourceIds, scratch);
+                w.writeVarInt(1);
+                writeRuleV2(w, (Rule) v, sourceIds);
             } else {
                 Rule[] arr = (Rule[]) v;
-                writeVarInt(out, arr.length);
-                for (int j = 0; j < arr.length; j++) writeRule(out, arr[j], sourceIds, scratch);
+                w.writeVarInt(arr.length);
+                for (int j = 0; j < arr.length; j++) writeRuleV2(w, arr[j], sourceIds);
             }
         }
     }
 
-    private static FragmentIndex readFragmentIndex(DataInputStream in, String[] sources, int evidenceLen, byte[] scratch)
-            throws IOException {
-        int count = in.readInt();
+    private static FragmentIndex readFragmentIndexV2(BinReader r, String[] sources, int evidenceLen) throws IOException {
+        int count = r.readVarInt();
         if (count < 0 || count > MAX_BINARY_ITEMS) throw new IOException("Invalid fragment index");
         if (count == 0) return FragmentIndex.EMPTY;
         FragmentIndex index = new FragmentIndex(count);
         for (int i = 0; i < count; i++) {
-            long key = in.readLong();
-            int n = readVarInt(in);
+            long key = r.readLong();
+            int n = r.readVarInt();
             if (n < 1 || n > 65536) throw new IOException("Invalid fragment bucket");
             Object val;
             if (n == 1) {
-                val = readRule(in, sources, evidenceLen, scratch);
+                val = readRuleV2(r, sources, evidenceLen);
             } else {
                 Rule[] arr = new Rule[n];
-                for (int j = 0; j < n; j++) arr[j] = readRule(in, sources, evidenceLen, scratch);
+                for (int j = 0; j < n; j++) arr[j] = readRuleV2(r, sources, evidenceLen);
                 val = arr;
             }
             index.putDirect(key, val);
@@ -727,46 +1039,46 @@ final class FilterRules {
         return index;
     }
 
-    private static void writeCosmeticHostTable(DataOutputStream out, HostTable table, byte[] scratch)
-            throws IOException {
-        out.writeInt(table.size);
+    private static void writeCosmeticHostTableV2(BinWriter w, HostTable table) {
+        w.writeVarInt(table.size);
         for (int i = 0; i < table.keys.length; i++) {
             String k = table.keys[i];
             if (k == null) continue;
-            writeUtf(out, k, scratch);
+            w.writeStr(k);
             Object v = table.values[i];
             if (v instanceof Cosmetic) {
-                writeVarInt(out, 1);
-                writeCosmetic(out, (Cosmetic) v, scratch);
+                w.writeVarInt(1);
+                writeCosmeticV2(w, (Cosmetic) v);
             } else {
                 Cosmetic[] arr = (Cosmetic[]) v;
-                writeVarInt(out, arr.length);
-                for (int j = 0; j < arr.length; j++) writeCosmetic(out, arr[j], scratch);
+                w.writeVarInt(arr.length);
+                for (int j = 0; j < arr.length; j++) writeCosmeticV2(w, arr[j]);
             }
         }
     }
 
-    private static void writeCosmetic(DataOutputStream out, Cosmetic c, byte[] scratch) throws IOException {
-        out.writeBoolean(c.allow);
-        writeUtf(out, c.selector, scratch);
-        writeScope(out, c.scope, scratch);
+    private static void writeCosmeticV2(BinWriter w, Cosmetic c) {
+        w.writeByte(c.allow ? 1 : 0);
+        w.writeStr(c.selector);
+        writeScopeV2(w, c.scope);
     }
 
-    private static HostTable readCosmeticHostTable(DataInputStream in, byte[] scratch) throws IOException {
-        int count = in.readInt();
+    private static HostTable readCosmeticHostTableV2(BinReader r) throws IOException {
+        int count = r.readVarInt();
         if (count < 0 || count > MAX_BINARY_ITEMS) throw new IOException("Invalid cosmetic table");
         if (count == 0) return HostTable.EMPTY;
         HostTable table = new HostTable(count);
         for (int i = 0; i < count; i++) {
-            String key = readUtf(in, scratch);
-            int n = readVarInt(in);
+            String key = r.readStr();
+            if (key == null) throw new IOException("Missing cosmetic host key");
+            int n = r.readVarInt();
             if (n < 1 || n > 65536) throw new IOException("Invalid cosmetic bucket");
             Object val;
             if (n == 1) {
-                val = readCosmetic(in, scratch);
+                val = readCosmeticV2(r);
             } else {
                 Cosmetic[] arr = new Cosmetic[n];
-                for (int j = 0; j < n; j++) arr[j] = readCosmetic(in, scratch);
+                for (int j = 0; j < n; j++) arr[j] = readCosmeticV2(r);
                 val = arr;
             }
             table.putDirect(key, val);
@@ -774,10 +1086,11 @@ final class FilterRules {
         return table;
     }
 
-    private static Cosmetic readCosmetic(DataInputStream in, byte[] scratch) throws IOException {
-        boolean allow = in.readBoolean();
-        String selector = readUtf(in, scratch);
-        Scope scope = readScope(in, scratch);
+    private static Cosmetic readCosmeticV2(BinReader r) throws IOException {
+        boolean allow = r.readUnsignedByte() != 0;
+        String selector = r.readStr();
+        if (selector == null) throw new IOException("Missing cosmetic selector");
+        Scope scope = readScopeV2(r);
         return new Cosmetic(scope, selector, allow);
     }
 
@@ -857,12 +1170,18 @@ final class FilterRules {
         static final HostTable EMPTY = new HostTable();
         final String[] keys;
         final Object[] values;
+        final int[] hashes;
+        final long[] bloom;
+        final int bloomWordMask;
         final int size;
         private final int mask;
 
         private HostTable() {
             keys = new String[0];
             values = new Object[0];
+            hashes = new int[0];
+            bloom = new long[0];
+            bloomWordMask = 0;
             size = 0;
             mask = 0;
         }
@@ -871,6 +1190,10 @@ final class FilterRules {
             int cap = nextPow2(Math.max(16, expectedSize * 2));
             keys = new String[cap];
             values = new Object[cap];
+            hashes = new int[cap];
+            int bWords = Math.max(8, Math.min(2048, nextPow2(Math.max(8, expectedSize >>> 2))));
+            bloom = new long[bWords];
+            bloomWordMask = bWords - 1;
             size = expectedSize;
             mask = cap - 1;
         }
@@ -878,27 +1201,46 @@ final class FilterRules {
         private HostTable(String[] keys, Object[] values, int size) {
             this.keys = keys;
             this.values = values;
+            this.hashes = new int[keys.length];
+            int bWords = Math.max(8, Math.min(2048, nextPow2(Math.max(8, size >>> 2))));
+            this.bloom = new long[bWords];
+            this.bloomWordMask = bWords - 1;
             this.size = size;
             this.mask = keys.length - 1;
+            for (int i = 0; i < keys.length; i++) {
+                String k = keys[i];
+                if (k == null) continue;
+                int h = mix32(hashRange(k, 0, k.length()));
+                this.hashes[i] = h;
+                long check = (1L << (h >>> 11)) | (1L << (h >>> 17));
+                this.bloom[h & this.bloomWordMask] |= check;
+            }
         }
 
         boolean isEmpty() { return size == 0; }
 
         void putDirect(String key, Object val) {
-            int slot = mix32(hashRange(key, 0, key.length())) & mask;
+            int h = mix32(hashRange(key, 0, key.length()));
+            long check = (1L << (h >>> 11)) | (1L << (h >>> 17));
+            bloom[h & bloomWordMask] |= check;
+            int slot = h & mask;
             while (keys[slot] != null) slot = (slot + 1) & mask;
             keys[slot] = key;
             values[slot] = val;
+            hashes[slot] = h;
         }
 
         Object get(String host, int start) {
             if (size == 0) return null;
             int len = host.length() - start;
-            int slot = mix32(hashRange(host, start, host.length())) & mask;
+            int h = mix32(hashRange(host, start, host.length()));
+            long check = (1L << (h >>> 11)) | (1L << (h >>> 17));
+            if ((bloom[h & bloomWordMask] & check) != check) return null;
+            int slot = h & mask;
             for (;;) {
                 String k = keys[slot];
                 if (k == null) return null;
-                if (k.length() == len && host.regionMatches(start, k, 0, len)) return values[slot];
+                if (hashes[slot] == h && k.length() == len && host.regionMatches(start, k, 0, len)) return values[slot];
                 slot = (slot + 1) & mask;
             }
         }
@@ -1025,7 +1367,7 @@ final class FilterRules {
         final long[] keys;
         final Object[] values;
         final int size;
-        private final int bloomBitMask;
+        final int bloomWordMask;
         private final int tableMask;
 
         private FragmentIndex() {
@@ -1033,15 +1375,15 @@ final class FilterRules {
             keys = new long[0];
             values = new Object[0];
             size = 0;
-            bloomBitMask = 0;
+            bloomWordMask = 0;
             tableMask = 0;
         }
 
         FragmentIndex(int expectedSize) {
             int cap = nextPow2(Math.max(16, expectedSize * 2));
-            int bloomWords = Math.max(8, Math.min(512, cap >>> 3));
+            int bloomWords = Math.max(16, Math.min(512, cap >>> 2));
             bloom = new long[bloomWords];
-            bloomBitMask = (bloomWords << 6) - 1;
+            bloomWordMask = bloomWords - 1;
             keys = new long[cap];
             values = new Object[cap];
             size = expectedSize;
@@ -1052,23 +1394,16 @@ final class FilterRules {
 
         void putDirect(long code, Object value) {
             long mixed = mix64(code);
-            int b1 = (int) mixed & bloomBitMask;
-            int b2 = (int) (mixed >>> 32) & bloomBitMask;
-            bloom[b1 >>> 6] |= 1L << b1;
-            bloom[b2 >>> 6] |= 1L << b2;
-            int slot = (int) (mixed >>> 16) & tableMask;
+            long check = (1L << (int) (mixed >>> 16)) | (1L << (int) (mixed >>> 22));
+            bloom[(int) mixed & bloomWordMask] |= check;
+            int slot = (int) (mixed >>> 28) & tableMask;
             while (values[slot] != null) slot = (slot + 1) & tableMask;
             keys[slot] = code;
             values[slot] = value;
         }
 
-        Object get(long code) {
-            long mixed = mix64(code);
-            int b1 = (int) mixed & bloomBitMask;
-            if ((bloom[b1 >>> 6] & (1L << b1)) == 0L) return null;
-            int b2 = (int) (mixed >>> 32) & bloomBitMask;
-            if ((bloom[b2 >>> 6] & (1L << b2)) == 0L) return null;
-            int slot = (int) (mixed >>> 16) & tableMask;
+        Object getAfterBloom(long code, long mixed) {
+            int slot = (int) (mixed >>> 28) & tableMask;
             for (;;) {
                 Object v = values[slot];
                 if (v == null) return null;
@@ -1652,6 +1987,7 @@ final class FilterRules {
                                 || (mLen == 2 && text.regionMatches(pos, "1p", 0, 2))) {
                             party = -1;
                         } else if (mLen >= 7 && text.regionMatches(pos, "domain=", 0, 7)) {
+                            if (scope != Scope.ANY) return false;
                             scope = Scope.parse(text, pos + 7, end, '|');
                             if (scope == null) return false;
                         } else if (allow && mLen == 8 && text.regionMatches(pos, "document", 0, 8)) {
@@ -1696,11 +2032,13 @@ final class FilterRules {
                 }
                 if (page && (party != 0 || types != 0 || exceptTypes != 0)) return false;
                 Object pattern = null;
+                boolean portAnchored = false;
                 if (tailLen > 0 && !(tailLen == 1 && text.charAt(end) == '^')) {
+                    portAnchored = text.charAt(end) == ':';
                     pattern = compileMatcher(text, end, valEnd, true);
                     if (pattern == null) return false;
                 }
-                Rule r = makeRule(text, source, pattern, scope, allow, party, types, exceptTypes, cosmeticOnly, true);
+                Rule r = makeRule(text, source, pattern, scope, allow, party, types, exceptTypes, cosmeticOnly, true, portAnchored);
                 (page ? pageExceptions : hosts).add(host, r);
             } else {
                 if (page) return false;
@@ -1722,7 +2060,7 @@ final class FilterRules {
                 if (pattern == null) return false;
                 String value = text.substring(bodyStart, valEnd);
                 boolean simpleLiteral = pattern instanceof String;
-                Rule r = makeRule(text, source, pattern, scope, allow, party, types, exceptTypes, false, false);
+                Rule r = makeRule(text, source, pattern, scope, allow, party, types, exceptTypes, false, false, false);
                 PendingFragment pf = new PendingFragment(r, value, simpleLiteral);
                 if (allow) allowFrags.add(pf);
                 else blockFrags.add(pf);
@@ -1732,14 +2070,16 @@ final class FilterRules {
         }
 
         private Rule makeRule(String text, String source, Object pattern, Scope scope, boolean allow,
-                              int party, int types, int exceptTypes, boolean cosmeticOnly, boolean anchored) {
+                              int party, int types, int exceptTypes, boolean cosmeticOnly, boolean anchored,
+                              boolean portAnchored) {
             int start = evidence.length;
-            if (!allow && source != null) evidence.appendUtf8(text);
+            if (!allow) evidence.appendUtf8(text);
             int mask = (types & 0xFF)
                     | ((exceptTypes & 0xFF) << 8)
                     | (allow ? FLAG_ALLOW : 0)
                     | (cosmeticOnly ? FLAG_COSMETIC_ONLY : 0)
                     | (anchored ? FLAG_ANCHORED : 0)
+                    | (portAnchored ? FLAG_PORT_ANCHORED : 0)
                     | (party > 0 ? FLAG_PARTY_3P : party < 0 ? FLAG_PARTY_1P : 0);
             Rule r = new Rule(pattern, scope, mask, source, start, evidence.length);
             if (allow) allowTexts.put(r, text);
@@ -1922,12 +2262,14 @@ final class FilterRules {
         }
 
         Rule withKeyEnd(int keyEnd) {
-            return new Rule(pattern, scope, mask | ((keyEnd & 0x3FF) << KEY_END_SHIFT), source, evidenceStart, evidenceEnd);
+            int cleared = mask & ~(0x3FF << KEY_END_SHIFT);
+            return new Rule(pattern, scope, cleared | ((keyEnd & 0x3FF) << KEY_END_SHIFT), source, evidenceStart, evidenceEnd);
         }
 
         boolean isAllow() { return (mask & FLAG_ALLOW) != 0; }
         boolean isCosmeticOnly() { return (mask & FLAG_COSMETIC_ONLY) != 0; }
         boolean needsParty() { return (mask & PARTY_MASK) != 0; }
+        boolean isPortAnchored() { return (mask & FLAG_PORT_ANCHORED) != 0; }
 
         boolean matchesPage(String top, String url, int pathStart, int urlLen) {
             if (scope != Scope.ANY && !scope.applies(top)) return false;
@@ -2051,6 +2393,19 @@ final class FilterRules {
         return len;
     }
 
+    private static int anchoredPortOffset(String url) {
+        int start = url.indexOf("://");
+        int len = url.length();
+        boolean inBracket = false;
+        for (int i = start < 0 ? 0 : start + 3; i < len; i++) {
+            char c = url.charAt(i);
+            if (c == '[') inBracket = true;
+            else if (c == ']') inBracket = false;
+            else if (c == '/' || c == '?' || c == '#' || (c == ':' && !inBracket)) return i;
+        }
+        return len;
+    }
+
     private static long step(long code, char c) {
         if (c >= 'A' && c <= 'Z') c = (char) (c | 32);
         return ((code << 8) | (c & 255)) & 0xffffffffffL;
@@ -2062,11 +2417,26 @@ final class FilterRules {
         return code;
     }
 
-    private static boolean isBoilerplate5Gram(long code) {
+    private static long[] buildBoilerplateSet() {
+        long[] table = new long[64];
+        int mask = table.length - 1;
         for (int i = 0; i < BOILERPLATE_5GRAMS.length; i++) {
-            if (BOILERPLATE_5GRAMS[i] == code) return true;
+            long g = BOILERPLATE_5GRAMS[i];
+            int slot = (int) mix64(g) & mask;
+            while (table[slot] != 0L) slot = (slot + 1) & mask;
+            table[slot] = g;
         }
-        return false;
+        return table;
+    }
+
+    private static boolean isBoilerplate5Gram(long code) {
+        int slot = (int) mix64(code) & BOILERPLATE_MASK;
+        for (;;) {
+            long k = BOILERPLATE_SET[slot];
+            if (k == 0L) return false;
+            if (k == code) return true;
+            slot = (slot + 1) & BOILERPLATE_MASK;
+        }
     }
 
     private static boolean isWordChar(char c) {
@@ -2130,7 +2500,7 @@ final class FilterRules {
     private static boolean isUnsafeSelector(String text, int start, int end) {
         for (int i = start; i < end; i++) {
             char c = text.charAt(i);
-            if (c == '{' || c == '}' || c == ';' || c == '@' || c == '\\') return true;
+            if (c == '{' || c == '}' || c == ';' || c == '@' || c == '\\' || c == '<') return true;
             if (c == ':') {
                 int rem = end - (i + 1);
                 if (rem >= 6) {

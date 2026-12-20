@@ -1,13 +1,14 @@
-# Aiko Browser 0.5.2
+# Aiko Browser 0.6.0
 
-Aiko Browser is a Java browser for Android 10 (API 29) and later. It uses the system WebView and a native Chinese-language interface. It includes bilingual translation, userscripts, site filtering and resumable downloads.
+Aiko Browser is a Java browser for Android 10 (API 29) and later. It uses the system WebView and a native Chinese-language interface, powered by the **Hyperion** filtering/search engine, bilingual translation, userscripts, universal Command Palette, named Tab Session Workspaces, Markdown/TOC page extraction, and 128-range resumable downloads.
 
-[Download the v0.5.2 APK](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.5.2/Aiko-Browser-0.5.2.apk) · [SHA256SUMS.txt](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.5.2/SHA256SUMS.txt) · [Release notes](https://github.com/UndergroundAlzar/Aiko-Browser/releases/tag/v0.5.2) · [简体中文](../README.md)
+[Download the v0.6.0 APK](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.6.0/Aiko-Browser-0.6.0.apk) · [SHA256SUMS.txt](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.6.0/SHA256SUMS.txt) · [Release notes](https://github.com/UndergroundAlzar/Aiko-Browser/releases/tag/v0.6.0) · [Invariants & Formal Proofs](INVARIANTS_AND_PROOFS.md) · [简体中文](../README.md)
 
 ## Features and controls
 
 | Feature | How it works |
 | --- | --- |
+| [Command Palette, Workspaces & Digest](CUSTOMIZATION.md#hyperion) | Enter `/cmd` for fuzzy search across tabs, bookmarks, history, tools and `/commands`. Use `/ws` to save/restore named tab workspaces (included in `.aiko` backups), `/toc` & `/md` for heading outlines, reading time and clean Markdown export, `/perf` for real-time telemetry + on-device benchmark, `/focus` for Zen Focus mode, and `/noimg` for global image blocking. |
 | [Home and reading shelf](CUSTOMIZATION.md#home) | Native home and new tabs open with a single search field. In **主页与定制**, turn off **原生页仅显示搜索框** to show shortcuts and the reading shelf. Shelf entries can include an offline MHTML snapshot. |
 | [Babel translation](CUSTOMIZATION.md#babel) | Enter `/babel` for bilingual reading. On streaming pages, each changed paragraph waits for 240 ms of inactivity before translation. Stale replies are discarded. Choose from five display styles, translate selections or translate text in an input field. |
 | [Site filtering](CUSTOMIZATION.md#filtering) | Use the address-bar shield for per-site settings. Service Worker requests use site rules and exceptions when the source site is identifiable. Requests from an unknown source pass through. |

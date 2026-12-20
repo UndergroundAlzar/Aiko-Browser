@@ -217,7 +217,7 @@ public final class SiteFilter {
     private static final int GZIP_BUFFER = 32 * 1024;
     private static final int IO_BUFFER = 64 * 1024;
     private static final int CACHE_MAGIC = 0x41494B43; // "AIKC"
-    private static final int CACHE_VERSION = 3;
+    private static final int CACHE_VERSION = 4;
     private static final String CACHE_FILE = "filter-rules-v1.bin";
     private static final int CSS_CACHE_LIMIT = 16;
 
@@ -1548,6 +1548,7 @@ public final class SiteFilter {
             String tracker = bootstrapMatch(page.host, host);
             if (tracker == null) return false;
             page.trace.addBootstrap(host, tracker);
+            BrowserTelemetry.recordAdBlock(host, false);
             return true;
         }
         Decision decision = page.decision;
@@ -1558,7 +1559,12 @@ public final class SiteFilter {
                 uri.getEncodedPath(), request.getRequestHeaders());
         if (match == null) return false;
         page.trace.add(host, snapshot, match);
+        BrowserTelemetry.recordAdBlock(host, false);
         return true;
+    }
+
+    FilterRules currentRules() {
+        return rules;
     }
 
     /** Quick adblock check for preconnect/prefetch filtering without WebResourceRequest. */
@@ -1595,15 +1601,18 @@ public final class SiteFilter {
         String sourceHost = extractHostFast(sourceUrl);
         if (!enabled(sourceHost)) return false;
         FilterRules snapshot = rules;
-        if (snapshot == FilterRules.EMPTY) return bootstrapMatch(sourceHost, host) != null;
-        return workerMatch(snapshot, sourceUrl, sourceHost, host, uri.toString(), uri.getEncodedPath(), headers);
+        boolean blocked = (snapshot == FilterRules.EMPTY)
+                ? (bootstrapMatch(sourceHost, host) != null)
+                : workerMatch(snapshot, sourceUrl, sourceHost, host, uri.toString(), uri.getEncodedPath(), headers);
+        if (blocked) BrowserTelemetry.recordAdBlock(host, true);
+        return blocked;
     }
 
     static String workerSource(Map<String, String> headers) {
         // A Referer may contain the path needed by a document exception. Origin is a fallback.
-        String source = header(headers, "Referer");
+        String source = header(headers, "Referer", "referer");
         if (extractHostFast(source) != null) return source;
-        source = header(headers, "Origin");
+        source = header(headers, "Origin", "origin");
         return extractHostFast(source) != null ? source : null;
     }
 
@@ -1621,18 +1630,20 @@ public final class SiteFilter {
 
     private static FilterRules.Rule matchRequest(FilterRules rules, String sourceHost, String siteKey,
                                                  String host, String url, String path, Map<String, String> headers) {
-        String dest = header(headers, "Sec-Fetch-Dest");
+        String dest = header(headers, "Sec-Fetch-Dest", "sec-fetch-dest");
         int type = FilterRules.requestType(dest, dest == null ? path : null);
         if (type == 0 && "empty".equals(dest)) {
-            String mode = header(headers, "Sec-Fetch-Mode");
+            String mode = header(headers, "Sec-Fetch-Mode", "sec-fetch-mode");
             if ("cors".equals(mode) || "same-origin".equals(mode)) type = 64;
         }
-        return rules.blockingRule(sourceHost, siteKey, host, url, type, header(headers, "Sec-Fetch-Site"));
+        return rules.blockingRule(sourceHost, siteKey, host, url, type, header(headers, "Sec-Fetch-Site", "sec-fetch-site"));
     }
 
-    private static String header(Map<String, String> headers, String name) {
+    private static String header(Map<String, String> headers, String name, String lower) {
         if (headers == null || headers.isEmpty()) return null;
         String value = headers.get(name);
+        if (value != null) return value;
+        value = headers.get(lower);
         if (value == null) {
             for (Map.Entry<String, String> entry : headers.entrySet()) {
                 if (name.equalsIgnoreCase(entry.getKey())) return entry.getValue();

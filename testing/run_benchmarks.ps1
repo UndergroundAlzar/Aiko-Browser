@@ -179,10 +179,34 @@ try {
             $v040CompileCp = ($prefixCp + @($androidJar) + $extraJars.ToArray()) -join ';'
             $v040RunCp = (@($v040Classes) + $prefixCp + @($jsonJar, $androidJar) + $extraJars.ToArray()) -join ';'
             Run-Timed "javac V040EnginesCheck" {
-                & $javac -encoding UTF-8 -cp $v040CompileCp -d $v040Classes $startCfgSrc $bangSrc $backupSrc $qrSrc $siteExtrasSrc $siteFilterSrc $wvPerfSrc $v040Check
+                $telemetrySrc = Join-Path $src 'BrowserTelemetry.java'
+                & $javac -encoding UTF-8 -cp $v040CompileCp -d $v040Classes $startCfgSrc $bangSrc $backupSrc $qrSrc $siteExtrasSrc $telemetrySrc $siteFilterSrc $wvPerfSrc $v040Check
             }
             Run-Timed "V040EnginesCheck" {
                 & $java -cp $v040RunCp app.aikobrowser.V040EnginesCheck
+            }
+
+            # v0.6.0 PropertyAndInvariantSuite + HyperionBench
+            $pbtTest = Join-Path $testing 'PropertyAndInvariantSuite.java'
+            $hyperBench = Join-Path $testing 'HyperionBench.java'
+            $cmdPalSrc = Join-Path $src 'CommandPalette.java'
+            $sessVaultSrc = Join-Path $src 'SessionVault.java'
+            $pageDigSrc = Join-Path $src 'PageDigest.java'
+            if ((Test-Path -LiteralPath $pbtTest) -and (Test-Path -LiteralPath $cmdPalSrc)) {
+                $v060Classes = Join-Path $ClassesDir 'v060'
+                New-Item -ItemType Directory -Path $v060Classes -Force | Out-Null
+                $babelRef = Join-Path $ClassesDir 'babel'
+                $v060CompileCp = (@($v040Classes, $babelRef) + $prefixCp + @($androidJar) + $extraJars.ToArray()) -join ';'
+                $v060RunCp = (@($v060Classes, $v040Classes, $babelRef) + $prefixCp + @($jsonJar, $androidJar) + $extraJars.ToArray()) -join ';'
+                Run-Timed "javac v0.6.0 PropertyAndInvariantSuite & HyperionBench" {
+                    & $javac -encoding UTF-8 -cp $v060CompileCp -d $v060Classes $cmdPalSrc $sessVaultSrc $pageDigSrc $pbtTest $hyperBench
+                }
+                Run-Timed "PropertyAndInvariantSuite" {
+                    & $java -cp $v060RunCp app.aikobrowser.PropertyAndInvariantSuite
+                }
+                Run-Timed "HyperionBench" {
+                    & $java -cp $v060RunCp app.aikobrowser.HyperionBench (Join-Path $RepoRoot 'app/src/main/assets/filters')
+                }
             }
         }
     }

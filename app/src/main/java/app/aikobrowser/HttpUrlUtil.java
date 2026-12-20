@@ -105,7 +105,7 @@ public final class HttpUrlUtil {
             int after = close + 1;
             if (after < authEnd) {
                 if (url.charAt(after) != ':') return -1;
-                if (after + 1 < authEnd && parsePort(url, after + 1, authEnd) < 0) return -1;
+                if (after + 1 < authEnd && parsePort(url, after + 1, authEnd) <= 0) return -1;
             }
             return authEnd;
         }
@@ -126,16 +126,16 @@ public final class HttpUrlUtil {
         }
         int hostEnd = colon >= 0 ? colon : authEnd;
         if (hostEnd <= authStart) return -1;
-        // Reject hosts consisting solely of dots (e.g. "http://./")
         boolean hasNonDot = false;
+        boolean hasNonAscii = false;
         for (int i = authStart; i < hostEnd; i++) {
-            if (url.charAt(i) != '.') {
-                hasNonDot = true;
-                break;
-            }
+            char c = url.charAt(i);
+            if (c != '.') hasNonDot = true;
+            if (c > 0x7F) hasNonAscii = true;
         }
         if (!hasNonDot) return -1;
-        if (colon >= 0 && colon + 1 < authEnd && parsePort(url, colon + 1, authEnd) < 0) {
+        if (hasNonAscii && normalizeHostRange(url, authStart, hostEnd).isEmpty()) return -1;
+        if (colon >= 0 && colon + 1 < authEnd && parsePort(url, colon + 1, authEnd) <= 0) {
             return -1;
         }
         return authEnd;

@@ -371,6 +371,11 @@
     }
 
     function hasVisibleDimensions(el) {
+        if (el.hidden) return false;
+        const inlineStyle = el.style;
+        if (inlineStyle && (inlineStyle.display === 'none' || inlineStyle.visibility === 'hidden' || inlineStyle.opacity === '0')) {
+            return false;
+        }
         try {
             const style = window.getComputedStyle(el);
             if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {

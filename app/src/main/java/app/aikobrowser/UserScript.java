@@ -243,7 +243,7 @@ public final class UserScript {
 
         String[] aMainPre = splitPrerelease(a);
         String[] bMainPre = splitPrerelease(b);
-        int mainCmp = compareVersionSegments(aMainPre[0], bMainPre[0]);
+        int mainCmp = compareVersionSegments(aMainPre[0], bMainPre[0], true);
         if (mainCmp != 0) return mainCmp;
 
         boolean aHasPre = !aMainPre[1].isEmpty();
@@ -251,7 +251,7 @@ public final class UserScript {
         if (!aHasPre && !bHasPre) return 0;
         if (!aHasPre) return 1;  // 1.2.0 > 1.2.0-beta.1
         if (!bHasPre) return -1;
-        return compareVersionSegments(aMainPre[1], bMainPre[1]);
+        return compareVersionSegments(aMainPre[1], bMainPre[1], false);
     }
 
     private static String normalizeVersion(String v) {
@@ -271,10 +271,10 @@ public final class UserScript {
         return new String[]{v.substring(0, dash), v.substring(dash + 1)};
     }
 
-    private static int compareVersionSegments(String a, String b) {
+    private static int compareVersionSegments(String a, String b, boolean padZeros) {
         String[] pa = a.split("[._-]");
         String[] pb = b.split("[._-]");
-        int len = Math.max(pa.length, pb.length);
+        int len = padZeros ? Math.max(pa.length, pb.length) : Math.min(pa.length, pb.length);
         for (int i = 0; i < len; i++) {
             String sa = i < pa.length ? pa[i] : "0";
             String sb = i < pb.length ? pb[i] : "0";
@@ -282,20 +282,23 @@ public final class UserScript {
             int cmp = compareToken(sa, sb);
             if (cmp != 0) return cmp;
         }
-        return 0;
+        return padZeros ? 0 : Integer.compare(pa.length, pb.length);
     }
 
     private static int compareToken(String a, String b) {
         boolean aNum = isAllDigits(a);
         boolean bNum = isAllDigits(b);
         if (aNum && bNum) return compareUnsignedDecimal(a, b);
+        if (aNum != bNum) return aNum ? -1 : 1; // SemVer 2.0: numeric identifiers have lower precedence than non-numeric
         int ia = 0, ib = 0;
         while (ia < a.length() && ib < b.length()) {
             char ca = a.charAt(ia), cb = b.charAt(ib);
-            if (Character.isDigit(ca) && Character.isDigit(cb)) {
+            boolean da = ca >= '0' && ca <= '9';
+            boolean db = cb >= '0' && cb <= '9';
+            if (da && db) {
                 int ja = ia, jb = ib;
-                while (ja < a.length() && Character.isDigit(a.charAt(ja))) ja++;
-                while (jb < b.length() && Character.isDigit(b.charAt(jb))) jb++;
+                while (ja < a.length() && a.charAt(ja) >= '0' && a.charAt(ja) <= '9') ja++;
+                while (jb < b.length() && b.charAt(jb) >= '0' && b.charAt(jb) <= '9') jb++;
                 int cmp = compareUnsignedDecimal(a.substring(ia, ja), b.substring(ib, jb));
                 if (cmp != 0) return cmp;
                 ia = ja;
