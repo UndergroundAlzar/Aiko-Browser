@@ -528,6 +528,7 @@ public final class MainActivity extends Activity {
             @Override public MenuConfig menuConfig() { return menuConfig; }
             @Override public StartPageConfig startPageConfig() { return startPageConfig; }
             @Override public PerfProfiles.Profile activePerfProfile() { return activeProfile; }
+            @Override public int defaultDownloadLanes() { return PerfProfiles.getDefaultDownloadLanes(MainActivity.this); }
             @Override public String appVersionName() { return MainActivity.this.appVersionName(); }
             @Override public String babelSummary() { return babelConfig.activeEngineDisplayName(); }
             @Override public String searchEngineName() { return SearchEngines.engineName(SearchEngines.currentId(MainActivity.this)); }
@@ -547,6 +548,7 @@ public final class MainActivity extends Activity {
             @Override public void openThemeStudio() { showThemeStudio(); }
             @Override public void openPerformanceCenter() { showPerformanceCenter(); }
             @Override public void openPerformanceDiagnostics() { showPerformance(); }
+            @Override public void openDownloadConcurrencySettings() { showDownloadConcurrencySheet(null); }
             @Override public void openCustomizationSheet() { AikoV040Ui.showCustomizationSheet(v040Host); }
             @Override public void openGestureSettings() { showGestureSettings(); }
             @Override public void openBabelSheet() {
@@ -598,7 +600,8 @@ public final class MainActivity extends Activity {
                     if (isDestroyed() || !HttpUrlUtil.isHttp(url)) return;
                     String fname = (filename == null || filename.trim().isEmpty())
                             ? URLUtil.guessFileName(url, null, null) : filename.trim();
-                    int lanes = Math.min(16, activeProfile.downloadLanes);
+                    int lanes = PerfProfiles.getDefaultDownloadLanes(MainActivity.this);
+                    DownloadService.setMaxLanesLimit(Math.max(activeProfile.downloadLanes, lanes));
                     try {
                         DownloadService.start(MainActivity.this, url, fname, null, lanes,
                                 () -> toast("已加入下载队列：" + fname));
@@ -750,7 +753,8 @@ public final class MainActivity extends Activity {
         int capFromProfile = WebViewPerf.maxActiveTabsForProfile(activeProfile);
         maxHotTabs = isLowRam ? Math.min(capFromProfile, 3) : capFromProfile;
         if (displayMode != null) displayMode.applyProfile(activeProfile);
-        DownloadService.setMaxLanesLimit(activeProfile.downloadLanes);
+        DownloadService.setMaxLanesLimit(Math.max(activeProfile.downloadLanes,
+                PerfProfiles.getDefaultDownloadLanes(this)));
         WebViewPerf.applyFlagshipProfileTuning(activeProfile, isLowRam);
         for (Tab t : tabs) {
             if (t.view != null) {
@@ -3448,6 +3452,9 @@ public final class MainActivity extends Activity {
             case NO_IMAGES:
                 toggleNoImageMode();
                 break;
+            case DOWNLOADS:
+                showDownloads();
+                break;
             default:
                 break;
         }
@@ -3564,7 +3571,9 @@ public final class MainActivity extends Activity {
     }
 
     private void openTelemetryHud() {
+        int dlLanes = PerfProfiles.getDefaultDownloadLanes(this);
         String perfInfo = (activeProfile != null ? activeProfile.name : "均衡")
+                + " · 下载默认 " + dlLanes + "路(最高128)"
                 + " · " + WebViewPerf.flagshipFeatureSummary();
         BrowserTelemetry.showSheet(this, density, filter().currentRules(), perfInfo);
     }
@@ -5637,8 +5646,8 @@ public final class MainActivity extends Activity {
 
         // 3. Download lanes
         body.addView(AikoTheme.sectionHeader(this, density, "多线程下载并发上限"));
-        int[] laneVals = {8, 32, 64, 128};
-        String[] laneNames = {"8 路", "32 路", "64 路", "128 路"};
+        int[] laneVals = {8, 16, 32, 64, 128};
+        String[] laneNames = {"8 路", "16 路", "32 路", "64 路", "128 路"};
         addChoiceStrip(body, laneNames, laneVals, dlLanes, updateSummary);
 
         // 4. Hot tabs slider (2-12)
@@ -8077,7 +8086,105 @@ public final class MainActivity extends Activity {
 
     // ==================== DOWNLOADS & NAVIGATION HELPERS ====================
 
+    void showDownloadConcurrencySheet(Runnable onChanged) {
+        int initial = PerfProfiles.getDefaultDownloadLanes(this);
+        final int[] currentLanes = {initial};
+        Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout panel = AikoTheme.sheetContainer(this, density, "多线程下载并发设置", dialog::dismiss);
+
+        LinearLayout body = stack();
+        panel.addView(body, new LinearLayout.LayoutParams(-1, -2));
+
+        TextView badge = label("默认并发：" + currentLanes[0] + " 路线程（最高 128 路）", 14, AikoTheme.ACCENT_CYAN);
+        badge.setTypeface(AikoTheme.BOLD);
+        badge.setPadding(dp(14), dp(10), dp(14), dp(10));
+        badge.setBackground(AikoTheme.card(AikoTheme.CARD, AikoTheme.STROKE_ACCENT, density, dp(14)));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.bottomMargin = dp(10);
+        body.addView(badge, blp);
+
+        TextView tip = label("日常 100MB 以内文件推荐 16 路兼顾速度与服务器稳定性；大文件可随时拉至 32–128 路。", 11, AikoTheme.TEXT_MUTED);
+        tip.setPadding(dp(2), 0, dp(2), dp(8));
+        body.addView(tip);
+
+        SeekBar seek = new SeekBar(this);
+        seek.setMax(PerfProfiles.MAX_DOWNLOAD_LANES - PerfProfiles.MIN_DOWNLOAD_LANES);
+        seek.setProgress(currentLanes[0] - PerfProfiles.MIN_DOWNLOAD_LANES);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
+        slp.bottomMargin = dp(10);
+        body.addView(seek, slp);
+
+        int[] presets = {4, 8, 16, 32, 64, 128};
+        LinearLayout presetRow = new LinearLayout(this);
+        presetRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-1, -2);
+        plp.bottomMargin = dp(14);
+        body.addView(presetRow, plp);
+        TextView[] presetBtns = new TextView[presets.length];
+
+        Runnable syncUi = () -> {
+            int v = currentLanes[0];
+            badge.setText("默认并发：" + v + " 路线程（" + (v <= 16 ? "推荐日常/小文件" : (v <= 64 ? "高速大文件" : "极限满载")) + "）");
+            for (int i = 0; i < presets.length; i++) {
+                boolean sel = presets[i] == v;
+                TextView btn = presetBtns[i];
+                if (btn == null) continue;
+                btn.setTextColor(sel ? AikoTheme.onAccentColor() : AikoTheme.TEXT);
+                btn.setBackground(AikoTheme.card(
+                        sel ? AikoTheme.ACCENT : AikoTheme.PILL,
+                        sel ? 0 : AikoTheme.STROKE, density, dp(11)));
+            }
+        };
+
+        for (int i = 0; i < presets.length; i++) {
+            final int pv = presets[i];
+            TextView chip = label(pv + "路", 12, AikoTheme.TEXT);
+            chip.setTypeface(AikoTheme.MEDIUM);
+            chip.setGravity(Gravity.CENTER);
+            chip.setPadding(0, dp(8), 0, dp(8));
+            AikoTheme.attachPressFeedback(chip, 0.94f);
+            chip.setOnClickListener(v -> {
+                currentLanes[0] = pv;
+                seek.setProgress(pv - PerfProfiles.MIN_DOWNLOAD_LANES);
+                syncUi.run();
+            });
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -2, 1f);
+            if (i + 1 < presets.length) clp.rightMargin = dp(6);
+            presetRow.addView(chip, clp);
+            presetBtns[i] = chip;
+        }
+
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                currentLanes[0] = PerfProfiles.MIN_DOWNLOAD_LANES + p;
+                syncUi.run();
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) {}
+            @Override public void onStopTrackingTouch(SeekBar s) {}
+        });
+        syncUi.run();
+
+        TextView saveBtn = AikoTheme.badge(this, density, "保存为默认下载线程数",
+                AikoTheme.onAccentColor(), AikoTheme.ACCENT, 0);
+        saveBtn.setTextSize(14);
+        saveBtn.setTypeface(AikoTheme.BOLD);
+        saveBtn.setGravity(Gravity.CENTER);
+        AikoTheme.attachPressFeedback(saveBtn, 0.96f);
+        saveBtn.setOnClickListener(v -> {
+            int saved = PerfProfiles.setDefaultDownloadLanes(this, currentLanes[0]);
+            DownloadService.setMaxLanesLimit(Math.max(activeProfile.downloadLanes, saved));
+            dialog.dismiss();
+            toast("默认下载并发已设为 " + saved + " 路（最高 128 路）");
+            if (onChanged != null) onChanged.run();
+        });
+        body.addView(saveBtn, new LinearLayout.LayoutParams(-1, dp(44)));
+
+        showSheet(dialog, panel);
+    }
+
     void showNewDownload(String url, String name, String ua) {
+        int defaultLanes = PerfProfiles.getDefaultDownloadLanes(this);
         LinearLayout fields = stack();
         fields.setPadding(dp(24), dp(8), dp(24), 0);
         EditText link = input("https:// 文件链接");
@@ -8088,9 +8195,43 @@ public final class MainActivity extends Activity {
         EditText file = input("文件名");
         file.setText(name);
         fields.addView(file, new LinearLayout.LayoutParams(-1, dp(48)));
-        EditText count = input("并行路数，留空按文件大小自动分配（当前上限 " + activeProfile.downloadLanes + " 路）");
+        EditText count = input("并行路数 1–" + RangeDownload.MAX_LANES + "（默认 " + defaultLanes + " 路）");
         count.setInputType(InputType.TYPE_CLASS_NUMBER);
+        count.setText(String.valueOf(defaultLanes));
         fields.addView(count, new LinearLayout.LayoutParams(-1, dp(48)));
+
+        int[] quickPresets = {8, 16, 32, 64, 128};
+        LinearLayout quickRow = new LinearLayout(this);
+        quickRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(-1, -2);
+        qlp.topMargin = dp(6);
+        fields.addView(quickRow, qlp);
+        for (int i = 0; i < quickPresets.length; i++) {
+            final int lv = quickPresets[i];
+            TextView chip = label(lv + "路", 12, lv == defaultLanes ? AikoTheme.onAccentColor() : AikoTheme.TEXT);
+            chip.setTypeface(AikoTheme.MEDIUM);
+            chip.setGravity(Gravity.CENTER);
+            chip.setPadding(0, dp(6), 0, dp(6));
+            chip.setBackground(AikoTheme.card(
+                    lv == defaultLanes ? AikoTheme.ACCENT : AikoTheme.PILL,
+                    lv == defaultLanes ? 0 : AikoTheme.STROKE, density, dp(10)));
+            chip.setOnClickListener(v -> {
+                count.setText(String.valueOf(lv));
+                count.setSelection(count.getText().length());
+            });
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -2, 1f);
+            if (i + 1 < quickPresets.length) clp.rightMargin = dp(5);
+            quickRow.addView(chip, clp);
+        }
+
+        android.widget.CheckBox rememberDefault = new android.widget.CheckBox(this);
+        rememberDefault.setText("同时设为默认下载线程数");
+        rememberDefault.setTextSize(12);
+        rememberDefault.setTextColor(AikoTheme.TEXT_MUTED);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+        rlp.topMargin = dp(6);
+        fields.addView(rememberDefault, rlp);
+
         AlertDialog d = new AlertDialog.Builder(this).setTitle("下载文件").setView(fields)
                 .setPositiveButton("下载", null).setNegativeButton("取消", null).create();
         d.show();
@@ -8099,11 +8240,16 @@ public final class MainActivity extends Activity {
                 String chosen = link.getText().toString().trim();
                 if (!HttpUrlUtil.isHttp(chosen)) { link.setError("请输入 HTTP 或 HTTPS 文件链接"); return; }
                 String requested = count.getText().toString().trim();
-                int lanes = requested.isEmpty() ? Math.min(8, activeProfile.downloadLanes) : Integer.parseInt(requested);
+                int lanes = requested.isEmpty() ? defaultLanes : Integer.parseInt(requested);
                 if (lanes < 1 || lanes > RangeDownload.MAX_LANES) {
                     count.setError("输入 1–" + RangeDownload.MAX_LANES);
                     return;
                 }
+                if (rememberDefault.isChecked() && lanes != defaultLanes) {
+                    PerfProfiles.setDefaultDownloadLanes(this, lanes);
+                }
+                DownloadService.setMaxLanesLimit(Math.max(activeProfile.downloadLanes,
+                        Math.max(PerfProfiles.getDefaultDownloadLanes(this), lanes)));
                 String filename = file.getText().toString().trim();
                 if (filename.isEmpty()) filename = URLUtil.guessFileName(chosen, null, null);
                 DownloadService.start(this, chosen, filename, ua, lanes, () -> {

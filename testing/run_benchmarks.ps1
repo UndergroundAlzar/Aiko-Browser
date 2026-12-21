@@ -36,6 +36,7 @@ try {
         "$src/FilterRules.java", "$src/CustomFilterList.java", "$src/ScrollPositions.java",
         "$src/FilterTrace.java", "$src/SiteProfile.java",
         "$src/UserScript.java", "$src/UserScriptInput.java",
+        "$src/UserScriptMatcher.java",
         "$testing/RangeDownloadCheck.java", "$testing/DownloadQueueCheck.java", "$testing/FilterRulesCheck.java",
         "$testing/ScrollPositionsCheck.java", "$testing/UserCustomizationCheck.java",
         "$testing/SiteDiagnosticsCheck.java", "$testing/FilterRulesBench.java"
@@ -186,7 +187,7 @@ try {
                 & $java -cp $v040RunCp app.aikobrowser.V040EnginesCheck
             }
 
-            # v0.6.0 PropertyAndInvariantSuite + HyperionBench
+            # v0.7.0 PropertyAndInvariantSuite + HyperionBench
             $pbtTest = Join-Path $testing 'PropertyAndInvariantSuite.java'
             $hyperBench = Join-Path $testing 'HyperionBench.java'
             $cmdPalSrc = Join-Path $src 'CommandPalette.java'
@@ -198,7 +199,7 @@ try {
                 $babelRef = Join-Path $ClassesDir 'babel'
                 $v060CompileCp = (@($v040Classes, $babelRef) + $prefixCp + @($androidJar) + $extraJars.ToArray()) -join ';'
                 $v060RunCp = (@($v060Classes, $v040Classes, $babelRef) + $prefixCp + @($jsonJar, $androidJar) + $extraJars.ToArray()) -join ';'
-                Run-Timed "javac v0.6.0 PropertyAndInvariantSuite & HyperionBench" {
+                Run-Timed "javac v0.7.0 PropertyAndInvariantSuite & HyperionBench" {
                     & $javac -encoding UTF-8 -cp $v060CompileCp -d $v060Classes $cmdPalSrc $sessVaultSrc $pageDigSrc $pbtTest $hyperBench
                 }
                 Run-Timed "PropertyAndInvariantSuite" {

@@ -13,7 +13,7 @@ final class FilterRules {
     static final FilterRules EMPTY = new FilterRules();
     private static final int BINARY_MAGIC = 0x41494B46; // "AIKF"
     private static final int BINARY_END = 0x464B4941;   // "FKIA"
-    private static final int BINARY_VERSION = 2;
+    private static final int BINARY_VERSION = 3;
     private static final int MAX_BINARY_ITEMS = 600_000;
     private static final int MAX_EVIDENCE_BYTES = 24 * 1024 * 1024;
     private static final int MAX_BINARY_BLOB_BYTES = 64 * 1024 * 1024;
@@ -44,7 +44,7 @@ final class FilterRules {
     private static final int SITE_KEY_CACHE_MASK = 1023;
     private static final int CSS_CACHE_MASK = 255;
     private static final int PAGE_CSS_CACHE_MASK = 255;
-    private static final int DECISION_SET_MASK = 511;
+    private static final int DECISION_SET_MASK = 1023;
 
     private static final class SiteKeyEntry {
         final String host, key;
@@ -227,32 +227,36 @@ final class FilterRules {
     // exceptions conservatively when a worker request has only the origin to go on.
     boolean exceptsPage(String host, String url, boolean cosmetic, boolean unknownPath) {
         if (host == null || url == null || pageExceptions.isEmpty()) return false;
+        int lastDot = host.lastIndexOf('.');
+        if (lastDot < 0) return false;
         int pathStart = -1;
         int urlLen = url.length();
-        for (int start = 0; ; ) {
-            int dot = host.indexOf('.', start);
-            if (dot < 0) break;
-            Object bucket = pageExceptions.get(host, start);
-            if (bucket != null) {
-                if (bucket instanceof Rule) {
-                    Rule rule = (Rule) bucket;
-                    if (!rule.isCosmeticOnly() || cosmetic) {
-                        if (unknownPath && rule.scope.applies(host)) return true;
-                        if (rule.pattern != null && pathStart < 0) pathStart = anchoredOffset(url);
-                        if (rule.matchesPage(host, url, pathStart, urlLen)) return true;
-                    }
-                } else {
-                    Rule[] list = (Rule[]) bucket;
-                    for (int i = 0; i < list.length; i++) {
-                        Rule rule = list[i];
-                        if (rule.isCosmeticOnly() && !cosmetic) continue;
-                        if (unknownPath && rule.scope.applies(host)) return true;
-                        if (rule.pattern != null && pathStart < 0) pathStart = anchoredOffset(url);
-                        if (rule.matchesPage(host, url, pathStart, urlLen)) return true;
+        int h = 0;
+        for (int i = host.length() - 1; i > lastDot; i--) h = 31 * h + host.charAt(i);
+        for (int i = lastDot; i >= 0; i--) {
+            h = 31 * h + host.charAt(i);
+            if (i == 0 || host.charAt(i - 1) == '.') {
+                Object bucket = pageExceptions.getWithHash(host, i, h);
+                if (bucket != null) {
+                    if (bucket instanceof Rule) {
+                        Rule rule = (Rule) bucket;
+                        if (!rule.isCosmeticOnly() || cosmetic) {
+                            if (unknownPath && rule.scope.applies(host)) return true;
+                            if (rule.pattern != null && pathStart < 0) pathStart = anchoredOffset(url);
+                            if (rule.matchesPage(host, url, pathStart, urlLen)) return true;
+                        }
+                    } else {
+                        Rule[] list = (Rule[]) bucket;
+                        for (int j = 0; j < list.length; j++) {
+                            Rule rule = list[j];
+                            if (rule.isCosmeticOnly() && !cosmetic) continue;
+                            if (unknownPath && rule.scope.applies(host)) return true;
+                            if (rule.pattern != null && pathStart < 0) pathStart = anchoredOffset(url);
+                            if (rule.matchesPage(host, url, pathStart, urlLen)) return true;
+                        }
                     }
                 }
             }
-            start = dot + 1;
         }
         return false;
     }
@@ -330,39 +334,37 @@ final class FilterRules {
         int portStart = -1;
         Rule blocked = null;
 
-        // 1. Host-anchored rules (zero-alloc suffix walk, skipping single-label TLDs)
+        // 1. Host-anchored rules (single-pass right-to-left hash gather -> left-to-right RuleBucket + Scope-Bloom eval)
         if (!hosts.isEmpty()) {
-            for (int start = 0; ; ) {
-                int dot = host.indexOf('.', start);
-                if (dot < 0) break;
-                Object bucket = hosts.get(host, start);
-                if (bucket != null) {
-                    if (bucket instanceof Rule) {
-                        Rule rule = (Rule) bucket;
-                        boolean allow = rule.isAllow();
-                        if (blocked == null || allow) {
-                            if (rule.needsParty() && thirdState < 0) {
-                                thirdState = Objects.equals(topKey, siteKey(host)) ? 0 : 1;
-                            }
-                            int anchorPos = -1;
-                            if (rule.pattern != null) {
-                                if (rule.isPortAnchored()) {
-                                    if (portStart < 0) portStart = anchoredPortOffset(url);
-                                    anchorPos = portStart;
-                                } else {
-                                    if (pathStart < 0) pathStart = anchoredOffset(url);
-                                    anchorPos = pathStart;
-                                }
-                            }
-                            if (rule.appliesHost(topHost, url, anchorPos, urlLen, thirdState == 1, type)) {
-                                if (allow) return null;
-                                blocked = rule;
+            int lastDot = host.lastIndexOf('.');
+            if (lastDot >= 0) {
+                Object hit0 = null, hit1 = null, hit2 = null;
+                ArrayList<Object> extraHits = null;
+                int h = 0;
+                for (int i = host.length() - 1; i > lastDot; i--) h = 31 * h + host.charAt(i);
+                for (int i = lastDot; i >= 0; i--) {
+                    h = 31 * h + host.charAt(i);
+                    if (i == 0 || host.charAt(i - 1) == '.') {
+                        Object bucket = hosts.getWithHash(host, i, h);
+                        if (bucket != null) {
+                            if (hit0 == null) hit0 = bucket;
+                            else if (hit1 == null) hit1 = bucket;
+                            else if (hit2 == null) hit2 = bucket;
+                            else {
+                                if (extraHits == null) extraHits = new ArrayList<>(4);
+                                extraHits.add(bucket);
                             }
                         }
-                    } else {
-                        Rule[] list = (Rule[]) bucket;
-                        for (int i = 0; i < list.length; i++) {
-                            Rule rule = list[i];
+                    }
+                }
+                if (hit0 != null) {
+                    long topScopeMask = 0L;
+                    int hitCount = (extraHits != null) ? (3 + extraHits.size())
+                            : (hit2 != null ? 3 : (hit1 != null ? 2 : 1));
+                    for (int hi = hitCount - 1; hi >= 0; hi--) {
+                        Object bucket = hi == 0 ? hit0 : (hi == 1 ? hit1 : (hi == 2 ? hit2 : extraHits.get(hi - 3)));
+                        if (bucket instanceof Rule) {
+                            Rule rule = (Rule) bucket;
                             boolean allow = rule.isAllow();
                             if (blocked != null && !allow) continue;
                             if (rule.needsParty() && thirdState < 0) {
@@ -382,92 +384,205 @@ final class FilterRules {
                                 if (allow) return null;
                                 blocked = rule;
                             }
+                        } else {
+                            RuleBucket rb = (RuleBucket) bucket;
+                            if (rb.globalAllows.length > 0
+                                    && firstMatchHostRules(rb.globalAllows, topHost, topKey, host, url, urlLen, type, thirdState) != null) {
+                                return null;
+                            }
+                            if (rb.scopedAllowMask != 0L) {
+                                if (rb.scopedAllowIndex != null) {
+                                    if (matchIndexedScopedRules(rb.scopedAllowIndex, topHost, topKey, host, url, urlLen, type, thirdState) != null) {
+                                        return null;
+                                    }
+                                } else {
+                                    if (topScopeMask == 0L) topScopeMask = hostSuffixBloomMask(topHost);
+                                    if ((rb.scopedAllowMask & topScopeMask) != 0L
+                                            && firstMatchHostRules(rb.scopedAllows, topHost, topKey, host, url, urlLen, type, thirdState) != null) {
+                                        return null;
+                                    }
+                                }
+                            }
+                            if (blocked == null) {
+                                if (rb.globalBlocks.length > 0) {
+                                    blocked = firstMatchHostRules(rb.globalBlocks, topHost, topKey, host, url, urlLen, type, thirdState);
+                                }
+                                if (blocked == null && rb.scopedBlockMask != 0L) {
+                                    if (rb.scopedBlockIndex != null) {
+                                        blocked = matchIndexedScopedRules(rb.scopedBlockIndex, topHost, topKey, host, url, urlLen, type, thirdState);
+                                    } else {
+                                        if (topScopeMask == 0L) topScopeMask = hostSuffixBloomMask(topHost);
+                                        if ((rb.scopedBlockMask & topScopeMask) != 0L) {
+                                            blocked = firstMatchHostRules(rb.scopedBlocks, topHost, topKey, host, url, urlLen, type, thirdState);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                start = dot + 1;
             }
         }
 
         int scanLen = Math.min(urlLen, FRAGMENT_SCAN_LIMIT);
-        // 2. Fragment block rules (only scanned if not already blocked by hosts; bounded for DoS safety)
+        // 2. Fragment block rules (Wu-Manber sublinear skip-scan; bounded for DoS safety)
         if (blocked == null && !blockFragments.isEmpty() && scanLen >= 5) {
-            FragmentIndex idx = blockFragments;
-            long[] bloom = idx.bloom;
-            int bMask = idx.bloomWordMask;
-            long code = 0;
-            for (int i = 0; i < scanLen; i++) {
-                code = step(code, url.charAt(i));
-                if (i < 4) continue;
-                long mixed = mix64(code);
-                long check = (1L << (int) (mixed >>> 16)) | (1L << (int) (mixed >>> 22));
-                if ((bloom[(int) mixed & bMask] & check) != check) continue;
-                Object bucket = idx.getAfterBloom(code, mixed);
-                if (bucket == null) continue;
-                if (bucket instanceof Rule) {
-                    Rule rule = (Rule) bucket;
-                    if (rule.needsParty() && thirdState < 0) {
-                        thirdState = Objects.equals(topKey, siteKey(host)) ? 0 : 1;
-                    }
-                    if (rule.appliesFragment(topHost, url, scanLen, i, thirdState == 1, type)) {
-                        blocked = rule;
-                        break;
-                    }
-                } else {
-                    Rule[] list = (Rule[]) bucket;
-                    for (int j = 0; j < list.length; j++) {
-                        Rule rule = list[j];
-                        if (rule.needsParty() && thirdState < 0) {
-                            thirdState = Objects.equals(topKey, siteKey(host)) ? 0 : 1;
-                        }
-                        if (rule.appliesFragment(topHost, url, scanLen, i, thirdState == 1, type)) {
-                            blocked = rule;
-                            break;
-                        }
-                    }
-                    if (blocked != null) break;
-                }
-            }
+            blocked = scanFragmentIndex(blockFragments, topHost, topKey, host, url, scanLen, type, thirdState);
         }
 
-        // 3. Fragment allow rules (only scanned when a block rule matched!)
+        // 3. Fragment allow rules (Wu-Manber 2-gram skip-scan up to 4 chars/step; only when blocked!)
         if (blocked != null && !allowFragments.isEmpty() && scanLen >= 5) {
-            FragmentIndex idx = allowFragments;
-            long[] bloom = idx.bloom;
-            int bMask = idx.bloomWordMask;
-            long code = 0;
-            for (int i = 0; i < scanLen; i++) {
-                code = step(code, url.charAt(i));
-                if (i < 4) continue;
-                long mixed = mix64(code);
-                long check = (1L << (int) (mixed >>> 16)) | (1L << (int) (mixed >>> 22));
-                if ((bloom[(int) mixed & bMask] & check) != check) continue;
-                Object bucket = idx.getAfterBloom(code, mixed);
-                if (bucket == null) continue;
-                if (bucket instanceof Rule) {
-                    Rule rule = (Rule) bucket;
-                    if (rule.needsParty() && thirdState < 0) {
-                        thirdState = Objects.equals(topKey, siteKey(host)) ? 0 : 1;
-                    }
-                    if (rule.appliesFragment(topHost, url, scanLen, i, thirdState == 1, type)) {
-                        return null;
-                    }
-                } else {
-                    Rule[] list = (Rule[]) bucket;
-                    for (int j = 0; j < list.length; j++) {
-                        Rule rule = list[j];
-                        if (rule.needsParty() && thirdState < 0) {
-                            thirdState = Objects.equals(topKey, siteKey(host)) ? 0 : 1;
-                        }
-                        if (rule.appliesFragment(topHost, url, scanLen, i, thirdState == 1, type)) {
-                            return null;
-                        }
-                    }
-                }
+            if (scanFragmentIndex(allowFragments, topHost, topKey, host, url, scanLen, type, thirdState) != null) {
+                return null;
             }
         }
 
         return blocked;
+    }
+
+    private Rule scanFragmentIndex(FragmentIndex idx, String topHost, String topKey, String host,
+                                   String url, int scanLen, int type, int thirdState) {
+        byte[] shift = idx.shift;
+        long[] bloom = idx.bloom;
+        int bMask = idx.bloomWordMask;
+        if (idx.twoGramShift) {
+            // Wu-Manber 2-gram branchless case-folded shift table (1 KB L1-resident; skips up to 4 chars/step)
+            int i = 4;
+            while (i < scanLen) {
+                int jump = shift[((url.charAt(i - 1) & 31) << 5) | (url.charAt(i) & 31)];
+                if (jump > 0) {
+                    i += jump;
+                    continue;
+                }
+                long code = packGram5(url, i);
+                long fib = (code ^ (code >>> 17)) * 0x9E3779B97F4A7C15L;
+                long check = (1L << (int) (fib >>> 58)) | (1L << (int) (fib >>> 52));
+                if ((bloom[(int) (fib >>> 40) & bMask] & check) == check) {
+                    Object bucket = idx.getAfterBloom(code, fib);
+                    if (bucket != null) {
+                        Rule matched = matchFragmentBucket(bucket, topHost, topKey, host, url, scanLen, i, type, thirdState);
+                        if (matched != null) return matched;
+                    }
+                }
+                i++;
+            }
+            return null;
+        }
+        // Wu-Manber 3-gram branchless 15-bit case-folded shift table (32 KB; skips up to 3 chars/step)
+        int i = 4;
+        while (i < scanLen) {
+            int jump = shift[((url.charAt(i - 2) & 31) << 10) | ((url.charAt(i - 1) & 31) << 5) | (url.charAt(i) & 31)];
+            if (jump > 0) {
+                i += jump;
+                continue;
+            }
+            long code = packGram5(url, i);
+            long fib = (code ^ (code >>> 17)) * 0x9E3779B97F4A7C15L;
+            long check = (1L << (int) (fib >>> 58)) | (1L << (int) (fib >>> 52));
+            if ((bloom[(int) (fib >>> 40) & bMask] & check) == check) {
+                Object bucket = idx.getAfterBloom(code, fib);
+                if (bucket != null) {
+                    Rule matched = matchFragmentBucket(bucket, topHost, topKey, host, url, scanLen, i, type, thirdState);
+                    if (matched != null) return matched;
+                }
+            }
+            i++;
+        }
+        return null;
+    }
+
+    private static long packGram5(String url, int endIdx) {
+        int c0 = url.charAt(endIdx - 4); if (c0 >= 'A' && c0 <= 'Z') c0 |= 32;
+        int c1 = url.charAt(endIdx - 3); if (c1 >= 'A' && c1 <= 'Z') c1 |= 32;
+        int c2 = url.charAt(endIdx - 2); if (c2 >= 'A' && c2 <= 'Z') c2 |= 32;
+        int c3 = url.charAt(endIdx - 1); if (c3 >= 'A' && c3 <= 'Z') c3 |= 32;
+        int c4 = url.charAt(endIdx);     if (c4 >= 'A' && c4 <= 'Z') c4 |= 32;
+        return (((long) (c0 & 255)) << 32)
+                | (((long) (c1 & 255)) << 24)
+                | (((long) (c2 & 255)) << 16)
+                | (((long) (c3 & 255)) << 8)
+                | (long) (c4 & 255);
+    }
+
+    private Rule matchFragmentBucket(Object bucket, String topHost, String topKey, String host,
+                                     String url, int scanLen, int gramEndIdx, int type, int thirdState) {
+        if (bucket instanceof Rule) {
+            Rule rule = (Rule) bucket;
+            if (rule.needsParty() && thirdState < 0) {
+                thirdState = Objects.equals(topKey, siteKey(host)) ? 0 : 1;
+            }
+            return rule.appliesFragment(topHost, url, scanLen, gramEndIdx, thirdState == 1, type) ? rule : null;
+        }
+        Rule[] list = (Rule[]) bucket;
+        for (int j = 0; j < list.length; j++) {
+            Rule rule = list[j];
+            if (rule.needsParty() && thirdState < 0) {
+                thirdState = Objects.equals(topKey, siteKey(host)) ? 0 : 1;
+            }
+            if (rule.appliesFragment(topHost, url, scanLen, gramEndIdx, thirdState == 1, type)) {
+                return rule;
+            }
+        }
+        return null;
+    }
+
+    private Rule firstMatchHostRules(Rule[] list, String topHost, String topKey, String host,
+                                     String url, int urlLen, int type, int thirdState) {
+        int pathStart = -1;
+        int portStart = -1;
+        for (int j = 0; j < list.length; j++) {
+            Rule rule = list[j];
+            if (rule.needsParty() && thirdState < 0) {
+                thirdState = Objects.equals(topKey, siteKey(host)) ? 0 : 1;
+            }
+            int anchorPos = -1;
+            if (rule.pattern != null) {
+                if (rule.isPortAnchored()) {
+                    if (portStart < 0) portStart = anchoredPortOffset(url);
+                    anchorPos = portStart;
+                } else {
+                    if (pathStart < 0) pathStart = anchoredOffset(url);
+                    anchorPos = pathStart;
+                }
+            }
+            if (rule.appliesHost(topHost, url, anchorPos, urlLen, thirdState == 1, type)) {
+                return rule;
+            }
+        }
+        return null;
+    }
+
+    private Rule matchIndexedScopedRules(HostTable index, String topHost, String topKey, String host,
+                                         String url, int urlLen, int type, int thirdState) {
+        if (topHost == null || topHost.isEmpty()) return null;
+        int len = topHost.length();
+        int h = 0;
+        for (int i = len - 1; i >= 0; i--) {
+            char c = topHost.charAt(i);
+            if (c >= 'A' && c <= 'Z') c = (char) (c | 32);
+            h = 31 * h + c;
+            if (i == 0 || topHost.charAt(i - 1) == '.') {
+                Object bucket = index.getIgnoreCaseWithHash(topHost, i, h);
+                if (bucket == null) continue;
+                if (bucket instanceof Rule) {
+                    Rule rule = (Rule) bucket;
+                    if (rule.needsParty() && thirdState < 0) {
+                        thirdState = Objects.equals(topKey, siteKey(host)) ? 0 : 1;
+                    }
+                    int anchorPos = -1;
+                    if (rule.pattern != null) {
+                        anchorPos = rule.isPortAnchored() ? anchoredPortOffset(url) : anchoredOffset(url);
+                    }
+                    if (rule.appliesHost(topHost, url, anchorPos, urlLen, thirdState == 1, type)) {
+                        return rule;
+                    }
+                } else {
+                    Rule matched = firstMatchHostRules((Rule[]) bucket, topHost, topKey, host, url, urlLen, type, thirdState);
+                    if (matched != null) return matched;
+                }
+            }
+        }
+        return null;
     }
 
     String description(Rule rule) {
@@ -512,41 +627,73 @@ final class FilterRules {
 
     String computeCssForSiteUncached(String host) {
         if (host == null || cosmetics.isEmpty()) return "";
+        int len = host.length();
+        if (len == 0) return "";
+        Object hit0 = null, hit1 = null;
+        ArrayList<Object> extraHits = null;
+        int h = 0;
+        for (int i = len - 1; i >= 0; i--) {
+            h = 31 * h + host.charAt(i);
+            if (i == 0 || host.charAt(i - 1) == '.') {
+                Object bucket = cosmetics.getWithHash(host, i, h);
+                if (bucket != null) {
+                    if (hit0 == null) hit0 = bucket;
+                    else if (hit1 == null) hit1 = bucket;
+                    else {
+                        if (extraHits == null) extraHits = new ArrayList<>(4);
+                        extraHits.add(bucket);
+                    }
+                }
+            }
+        }
+        if (hit0 == null) return "";
+        if (hit1 == null && hit0 instanceof Cosmetic) {
+            Cosmetic rule = (Cosmetic) hit0;
+            if (rule.allow || !rule.scope.applies(host)) return "";
+            return rule.selector + "{display:none!important}\n";
+        }
         Set<String> hide = null;
         Set<String> allow = null;
-        for (int start = 0; ; ) {
-            Object bucket = cosmetics.get(host, start);
-            if (bucket != null) {
+        if (extraHits != null) {
+            for (int k = extraHits.size() - 1; k >= 0; k--) {
+                Object bucket = extraHits.get(k);
                 if (bucket instanceof Cosmetic) {
                     Cosmetic rule = (Cosmetic) bucket;
                     if (rule.scope.applies(host)) {
-                        if (rule.allow) {
-                            if (allow == null) allow = new HashSet<>(8);
-                            allow.add(rule.selector);
-                        } else {
-                            if (hide == null) hide = new LinkedHashSet<>(16);
-                            hide.add(rule.selector);
-                        }
+                        if (rule.allow) { if (allow == null) allow = new HashSet<>(8); allow.add(rule.selector); }
+                        else { if (hide == null) hide = new LinkedHashSet<>(16); hide.add(rule.selector); }
                     }
                 } else {
                     Cosmetic[] list = (Cosmetic[]) bucket;
                     for (int i = 0; i < list.length; i++) {
                         Cosmetic rule = list[i];
                         if (rule.scope.applies(host)) {
-                            if (rule.allow) {
-                                if (allow == null) allow = new HashSet<>(8);
-                                allow.add(rule.selector);
-                            } else {
-                                if (hide == null) hide = new LinkedHashSet<>(16);
-                                hide.add(rule.selector);
-                            }
+                            if (rule.allow) { if (allow == null) allow = new HashSet<>(8); allow.add(rule.selector); }
+                            else { if (hide == null) hide = new LinkedHashSet<>(16); hide.add(rule.selector); }
                         }
                     }
                 }
             }
-            int dot = host.indexOf('.', start);
-            if (dot < 0) break;
-            start = dot + 1;
+        }
+        for (int pass = 0; pass < 2; pass++) {
+            Object bucket = (pass == 0) ? hit1 : hit0;
+            if (bucket == null) continue;
+            if (bucket instanceof Cosmetic) {
+                Cosmetic rule = (Cosmetic) bucket;
+                if (rule.scope.applies(host)) {
+                    if (rule.allow) { if (allow == null) allow = new HashSet<>(8); allow.add(rule.selector); }
+                    else { if (hide == null) hide = new LinkedHashSet<>(16); hide.add(rule.selector); }
+                }
+            } else {
+                Cosmetic[] list = (Cosmetic[]) bucket;
+                for (int i = 0; i < list.length; i++) {
+                    Cosmetic rule = list[i];
+                    if (rule.scope.applies(host)) {
+                        if (rule.allow) { if (allow == null) allow = new HashSet<>(8); allow.add(rule.selector); }
+                        else { if (hide == null) hide = new LinkedHashSet<>(16); hide.add(rule.selector); }
+                    }
+                }
+            }
         }
         if (hide == null || hide.isEmpty()) return "";
         if (allow != null) hide.removeAll(allow);
@@ -559,28 +706,50 @@ final class FilterRules {
         return rules.toString();
     }
 
-    // --- Hyperion v2 Flat Binary Cache (single-buffer cursor, zero-copy ASCII strings, scope dedup) ---
+    // --- Hyperion X v3 Flat Binary Cache (sectioned parallel-decodable layout, compact pure-host encoding, fused ASCII+revHash) ---
 
     void writeBinary(DataOutputStream out) throws IOException {
-        BinWriter w = new BinWriter(Math.max(4096, (networkCount + cosmeticCount) * 22));
+        int est = Math.max(4096, (networkCount + cosmeticCount) * 16);
+        BinWriter meta = new BinWriter(Math.max(4096, exactSuffixes.size * 12 + 4096));
+        BinWriter hostsA = new BinWriter(Math.max(2048, est / 3));
+        BinWriter hostsB = new BinWriter(Math.max(2048, est / 3));
+        BinWriter auxBuf = new BinWriter(Math.max(2048, est / 2));
 
         ArrayList<String> sourceList = new ArrayList<>(8);
         Map<String, Integer> sourceIds = new HashMap<>(16);
-        collectSources(hosts, sourceList, sourceIds);
-        collectSources(pageExceptions, sourceList, sourceIds);
-        collectSources(blockFragments, sourceList, sourceIds);
-        collectSources(allowFragments, sourceList, sourceIds);
-        w.writeVarInt(sourceList.size());
-        for (int i = 0; i < sourceList.size(); i++) w.writeStr(sourceList.get(i));
+        ArrayList<Scope> scopeList = new ArrayList<>(256);
+        Map<Scope, Integer> scopeIds = new HashMap<>(512);
+        scopeList.add(Scope.ANY);
+        scopeIds.put(Scope.ANY, 0);
 
-        writeStringSetV2(w, exactSuffixes);
-        writeStringSetV2(w, wildcardSuffixes);
-        writeStringSetV2(w, exceptionSuffixes);
-        writeRuleHostTableV2(w, hosts, sourceIds);
-        writeRuleHostTableV2(w, pageExceptions, sourceIds);
-        writeFragmentIndexV2(w, blockFragments, sourceIds);
-        writeFragmentIndexV2(w, allowFragments, sourceIds);
-        writeCosmeticHostTableV2(w, cosmetics);
+        collectRulePools(hosts, sourceList, sourceIds, scopeList, scopeIds);
+        collectRulePools(pageExceptions, sourceList, sourceIds, scopeList, scopeIds);
+        collectRulePools(blockFragments, sourceList, sourceIds, scopeList, scopeIds);
+        collectRulePools(allowFragments, sourceList, sourceIds, scopeList, scopeIds);
+        collectCosmeticScopes(cosmetics, scopeList, scopeIds);
+
+        meta.writeVarInt(sourceList.size());
+        for (int i = 0; i < sourceList.size(); i++) meta.writeStr(sourceList.get(i));
+
+        meta.writeVarInt(scopeList.size());
+        for (int i = 1; i < scopeList.size(); i++) {
+            Scope s = scopeList.get(i);
+            meta.writeVarInt(s.include.length);
+            for (int j = 0; j < s.include.length; j++) meta.writeStr(s.include[j]);
+            meta.writeVarInt(s.exclude.length);
+            for (int j = 0; j < s.exclude.length; j++) meta.writeStr(s.exclude[j]);
+        }
+
+        writeStringSetV2(meta, exactSuffixes);
+        writeStringSetV2(meta, wildcardSuffixes);
+        writeStringSetV2(meta, exceptionSuffixes);
+        writeRuleHostTableV3(meta, pageExceptions, sourceIds, scopeIds);
+
+        writeRuleHostTableSplitV3(hostsA, hostsB, hosts, sourceIds, scopeIds);
+
+        writeFragmentIndexV3(auxBuf, blockFragments, sourceIds, scopeIds);
+        writeFragmentIndexV3(auxBuf, allowFragments, sourceIds, scopeIds);
+        writeCosmeticHostTableV3(auxBuf, cosmetics, scopeIds);
 
         out.writeInt(BINARY_MAGIC);
         out.writeInt(BINARY_VERSION);
@@ -589,8 +758,15 @@ final class FilterRules {
         out.writeInt(skipped);
         out.writeInt(evidence.length);
         out.write(evidence);
-        out.writeInt(w.len);
-        out.write(w.buf, 0, w.len);
+        out.writeInt(meta.len);
+        out.write(meta.buf, 0, meta.len);
+        out.writeInt(hosts.size);
+        out.writeInt(hostsA.len);
+        out.write(hostsA.buf, 0, hostsA.len);
+        out.writeInt(hostsB.len);
+        out.write(hostsB.buf, 0, hostsB.len);
+        out.writeInt(auxBuf.len);
+        out.write(auxBuf.buf, 0, auxBuf.len);
         out.writeInt(BINARY_END);
     }
 
@@ -605,54 +781,194 @@ final class FilterRules {
         if (evLen < 0 || evLen > MAX_EVIDENCE_BYTES) throw new IOException("Invalid evidence size");
         byte[] evidence = new byte[evLen];
         in.readFully(evidence);
-        int blobLen = in.readInt();
-        if (blobLen < 8 || blobLen > MAX_BINARY_BLOB_BYTES) throw new IOException("Invalid filter cache size");
-        byte[] blob = new byte[blobLen];
-        in.readFully(blob);
+        int metaLen = in.readInt();
+        if (metaLen < 2 || metaLen > MAX_BINARY_BLOB_BYTES) throw new IOException("Invalid meta section");
+        byte[] metaBlob = new byte[metaLen];
+        in.readFully(metaBlob);
+        int totalHosts = in.readInt();
+        if (totalHosts < 0 || totalHosts > MAX_BINARY_ITEMS) throw new IOException("Invalid hosts count");
+        int hostsALen = in.readInt();
+        if (hostsALen < 1 || hostsALen > MAX_BINARY_BLOB_BYTES) throw new IOException("Invalid hostsA section");
+        byte[] hostsABlob = new byte[hostsALen];
+        in.readFully(hostsABlob);
+        int hostsBLen = in.readInt();
+        if (hostsBLen < 1 || hostsBLen > MAX_BINARY_BLOB_BYTES) throw new IOException("Invalid hostsB section");
+        byte[] hostsBBlob = new byte[hostsBLen];
+        in.readFully(hostsBBlob);
+        int auxLen = in.readInt();
+        if (auxLen < 3 || auxLen > MAX_BINARY_BLOB_BYTES) throw new IOException("Invalid aux section");
+        byte[] auxBlob = new byte[auxLen];
+        in.readFully(auxBlob);
+        if ((long) metaLen + hostsALen + hostsBLen + auxLen > MAX_BINARY_BLOB_BYTES) throw new IOException("Filter cache too large");
         if (in.readInt() != BINARY_END) throw new IOException("Truncated filter cache");
 
-        BinReader r = new BinReader(blob);
+        BinReader mr = new BinReader(metaBlob);
 
-        int srcCount = r.readVarInt();
+        int srcCount = mr.readVarInt();
         if (srcCount < 0 || srcCount > 1024) throw new IOException("Invalid source pool");
         String[] sources = new String[srcCount];
-        for (int i = 0; i < srcCount; i++) sources[i] = r.readStr();
+        for (int i = 0; i < srcCount; i++) sources[i] = mr.readStr();
 
-        StringSet exact = readStringSetV2(r);
-        StringSet wild = readStringSetV2(r);
-        StringSet exc = readStringSetV2(r);
-        HostTable hosts = readRuleHostTableV2(r, sources, evLen);
-        HostTable pageExceptions = readRuleHostTableV2(r, sources, evLen);
-        FragmentIndex blockFragments = readFragmentIndexV2(r, sources, evLen);
-        FragmentIndex allowFragments = readFragmentIndexV2(r, sources, evLen);
-        HostTable cosmetics = readCosmeticHostTableV2(r);
-        if (r.pos != blobLen) throw new IOException("Corrupt filter cache tail");
+        int scopeCount = mr.readVarInt();
+        if (scopeCount < 1 || scopeCount > MAX_BINARY_ITEMS) throw new IOException("Invalid scope pool");
+        Scope[] scopes = new Scope[scopeCount];
+        scopes[0] = Scope.ANY;
+        for (int i = 1; i < scopeCount; i++) {
+            int incLen = mr.readVarInt();
+            if (incLen < 0 || incLen > 4096) throw new IOException("Invalid scope include");
+            String[] inc = incLen == 0 ? Scope.EMPTY : new String[incLen];
+            for (int j = 0; j < incLen; j++) {
+                inc[j] = mr.readStr();
+                if (inc[j] == null) throw new IOException("Null scope include");
+            }
+            int excLen = mr.readVarInt();
+            if (excLen < 0 || excLen > 4096) throw new IOException("Invalid scope exclude");
+            String[] exc = excLen == 0 ? Scope.EMPTY : new String[excLen];
+            for (int j = 0; j < excLen; j++) {
+                exc[j] = mr.readStr();
+                if (exc[j] == null) throw new IOException("Null scope exclude");
+            }
+            scopes[i] = new Scope(inc, exc);
+        }
+
+        StringSet exact = readStringSetV2(mr);
+        StringSet wild = readStringSetV2(mr);
+        StringSet exc = readStringSetV2(mr);
+        HostTable pageExceptions = readRuleHostTableV3(mr, sources, scopes, evLen, false);
+        if (mr.pos != metaLen) throw new IOException("Corrupt meta section tail");
+
+        HostTable hosts;
+        FragmentIndex blockFragments;
+        FragmentIndex allowFragments;
+        HostTable cosmetics;
+
+        if (totalHosts > 8192 && Runtime.getRuntime().availableProcessors() >= 3) {
+            final DecodedChunk[] chunkA = new DecodedChunk[1];
+            final Object[] auxResult = new Object[3];
+            final IOException[] errs = new IOException[2];
+            Thread workerA = new Thread(() -> {
+                try {
+                    BinReader ar = new BinReader(hostsABlob);
+                    chunkA[0] = readRuleChunkV3(ar, sources, scopes, evLen, true);
+                    if (ar.pos != hostsALen) throw new IOException("Corrupt hostsA section tail");
+                } catch (IOException e) {
+                    errs[0] = e;
+                }
+            }, "aiko-filter-hostsA");
+            Thread workerAux = new Thread(() -> {
+                try {
+                    BinReader ar = new BinReader(auxBlob);
+                    auxResult[0] = readFragmentIndexV3(ar, sources, scopes, evLen);
+                    auxResult[1] = readFragmentIndexV3(ar, sources, scopes, evLen);
+                    auxResult[2] = readCosmeticHostTableV3(ar, scopes);
+                    if (ar.pos != auxLen) throw new IOException("Corrupt aux section tail");
+                } catch (IOException e) {
+                    errs[1] = e;
+                }
+            }, "aiko-filter-aux");
+            workerA.start();
+            workerAux.start();
+            DecodedChunk chunkB;
+            try {
+                BinReader br = new BinReader(hostsBBlob);
+                chunkB = readRuleChunkV3(br, sources, scopes, evLen, true);
+                if (br.pos != hostsBLen) throw new IOException("Corrupt hostsB section tail");
+            } finally {
+                try { workerA.join(); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+                try { workerAux.join(); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+            }
+            if (errs[0] != null) throw errs[0];
+            if (errs[1] != null) throw errs[1];
+            DecodedChunk ca = chunkA[0];
+            if (ca.count + chunkB.count != totalHosts) throw new IOException("Hosts split count mismatch");
+            hosts = new HostTable(totalHosts);
+            for (int i = 0; i < ca.count; i++) hosts.putDirectWithRawHash(ca.keys[i], ca.rawHashes[i], ca.vals[i]);
+            for (int i = 0; i < chunkB.count; i++) hosts.putDirectWithRawHash(chunkB.keys[i], chunkB.rawHashes[i], chunkB.vals[i]);
+            blockFragments = (FragmentIndex) auxResult[0];
+            allowFragments = (FragmentIndex) auxResult[1];
+            cosmetics = (HostTable) auxResult[2];
+        } else {
+            BinReader ra = new BinReader(hostsABlob);
+            DecodedChunk ca = readRuleChunkV3(ra, sources, scopes, evLen, true);
+            if (ra.pos != hostsALen) throw new IOException("Corrupt hostsA section tail");
+            BinReader rb = new BinReader(hostsBBlob);
+            DecodedChunk cb = readRuleChunkV3(rb, sources, scopes, evLen, true);
+            if (rb.pos != hostsBLen) throw new IOException("Corrupt hostsB section tail");
+            if (ca.count + cb.count != totalHosts) throw new IOException("Hosts split count mismatch");
+            hosts = totalHosts == 0 ? HostTable.EMPTY : new HostTable(totalHosts);
+            for (int i = 0; i < ca.count; i++) hosts.putDirectWithRawHash(ca.keys[i], ca.rawHashes[i], ca.vals[i]);
+            for (int i = 0; i < cb.count; i++) hosts.putDirectWithRawHash(cb.keys[i], cb.rawHashes[i], cb.vals[i]);
+            BinReader ar = new BinReader(auxBlob);
+            blockFragments = readFragmentIndexV3(ar, sources, scopes, evLen);
+            allowFragments = readFragmentIndexV3(ar, sources, scopes, evLen);
+            cosmetics = readCosmeticHostTableV3(ar, scopes);
+            if (ar.pos != auxLen) throw new IOException("Corrupt aux section tail");
+        }
         return new FilterRules(hosts, pageExceptions, cosmetics, blockFragments, allowFragments,
                 exact, wild, exc, evidence, networkCount, cosmeticCount, skipped);
     }
 
-    private static void collectSources(HostTable table, List<String> list, Map<String, Integer> ids) {
+    private static void collectRulePools(HostTable table, List<String> srcList, Map<String, Integer> srcIds,
+                                         List<Scope> scopeList, Map<Scope, Integer> scopeIds) {
         Object[] vals = table.values;
         for (int i = 0; i < vals.length; i++) {
             Object v = vals[i];
             if (v == null) continue;
-            if (v instanceof Rule) registerSource(((Rule) v).source, list, ids);
-            else {
+            if (v instanceof Rule) {
+                Rule rule = (Rule) v;
+                registerSource(rule.source, srcList, srcIds);
+                registerScope(rule.scope, scopeList, scopeIds);
+            } else if (v instanceof RuleBucket) {
+                RuleBucket rb = (RuleBucket) v;
+                collectRuleArray(rb.globalAllows, srcList, srcIds, scopeList, scopeIds);
+                collectRuleArray(rb.scopedAllows, srcList, srcIds, scopeList, scopeIds);
+                collectRuleArray(rb.globalBlocks, srcList, srcIds, scopeList, scopeIds);
+                collectRuleArray(rb.scopedBlocks, srcList, srcIds, scopeList, scopeIds);
+            } else {
                 Rule[] arr = (Rule[]) v;
-                for (int j = 0; j < arr.length; j++) registerSource(arr[j].source, list, ids);
+                collectRuleArray(arr, srcList, srcIds, scopeList, scopeIds);
             }
         }
     }
 
-    private static void collectSources(FragmentIndex index, List<String> list, Map<String, Integer> ids) {
+    private static void collectRuleArray(Rule[] arr, List<String> srcList, Map<String, Integer> srcIds,
+                                         List<Scope> scopeList, Map<Scope, Integer> scopeIds) {
+        for (int j = 0; j < arr.length; j++) {
+            registerSource(arr[j].source, srcList, srcIds);
+            registerScope(arr[j].scope, scopeList, scopeIds);
+        }
+    }
+
+    private static void collectRulePools(FragmentIndex index, List<String> srcList, Map<String, Integer> srcIds,
+                                         List<Scope> scopeList, Map<Scope, Integer> scopeIds) {
         Object[] vals = index.values;
         for (int i = 0; i < vals.length; i++) {
             Object v = vals[i];
             if (v == null) continue;
-            if (v instanceof Rule) registerSource(((Rule) v).source, list, ids);
-            else {
+            if (v instanceof Rule) {
+                Rule rule = (Rule) v;
+                registerSource(rule.source, srcList, srcIds);
+                registerScope(rule.scope, scopeList, scopeIds);
+            } else {
                 Rule[] arr = (Rule[]) v;
-                for (int j = 0; j < arr.length; j++) registerSource(arr[j].source, list, ids);
+                for (int j = 0; j < arr.length; j++) {
+                    registerSource(arr[j].source, srcList, srcIds);
+                    registerScope(arr[j].scope, scopeList, scopeIds);
+                }
+            }
+        }
+    }
+
+    private static void collectCosmeticScopes(HostTable table, List<Scope> scopeList, Map<Scope, Integer> scopeIds) {
+        Object[] vals = table.values;
+        for (int i = 0; i < vals.length; i++) {
+            Object v = vals[i];
+            if (v == null) continue;
+            if (v instanceof Cosmetic) {
+                registerScope(((Cosmetic) v).scope, scopeList, scopeIds);
+            } else {
+                Cosmetic[] arr = (Cosmetic[]) v;
+                for (int j = 0; j < arr.length; j++) registerScope(arr[j].scope, scopeList, scopeIds);
             }
         }
     }
@@ -661,6 +977,13 @@ final class FilterRules {
         if (source != null && !ids.containsKey(source) && list.size() < 255) {
             ids.put(source, list.size());
             list.add(source);
+        }
+    }
+
+    private static void registerScope(Scope scope, List<Scope> list, Map<Scope, Integer> ids) {
+        if (scope != null && scope != Scope.ANY && !ids.containsKey(scope)) {
+            ids.put(scope, list.size());
+            list.add(scope);
         }
     }
 
@@ -761,6 +1084,7 @@ final class FilterRules {
     private static final class BinReader {
         final byte[] buf;
         int pos;
+        int lastRevHash;
 
         BinReader(byte[] buf) { this.buf = buf; }
 
@@ -845,6 +1169,31 @@ final class FilterRules {
             pos = p + len;
             return new String(buf, p, len, utf8 ? StandardCharsets.UTF_8 : StandardCharsets.ISO_8859_1);
         }
+
+        String readHostStrWithRevHash() throws IOException {
+            int tag = readVarInt();
+            if (tag == 0) return null;
+            if (tag == 1) {
+                lastRevHash = 0;
+                return "";
+            }
+            boolean utf8 = (tag & 1) != 0;
+            int len = (tag >>> 1) - 1;
+            if (len < 0 || len > 262_144) throw new IOException("String too large");
+            check(len);
+            int p = pos;
+            pos = p + len;
+            if (!utf8) {
+                int h = 0;
+                byte[] b = buf;
+                for (int i = p + len - 1; i >= p; i--) h = 31 * h + (b[i] & 0xFF);
+                lastRevHash = h;
+                return new String(b, p, len, StandardCharsets.ISO_8859_1);
+            }
+            String s = new String(buf, p, len, StandardCharsets.UTF_8);
+            lastRevHash = revHashRange(s, 0, s.length());
+            return s;
+        }
     }
 
     private static void writeStringSetV2(BinWriter w, StringSet set) {
@@ -868,7 +1217,7 @@ final class FilterRules {
         return b.build();
     }
 
-    private static void writeRuleV2(BinWriter w, Rule r, Map<String, Integer> sourceIds) {
+    private static void writeRuleV3(BinWriter w, Rule r, Map<String, Integer> sourceIds, Map<Scope, Integer> scopeIds) {
         w.writeInt(r.mask);
         w.writeVarInt(r.evidenceStart);
         w.writeVarInt(r.evidenceEnd - r.evidenceStart);
@@ -885,10 +1234,11 @@ final class FilterRules {
             w.writeByte((gp.anchorStart ? 1 : 0) | (gp.anchorEnd ? 2 : 0) | (gp.parts.length << 2));
             for (int i = 0; i < gp.parts.length; i++) w.writeStr(gp.parts[i]);
         }
-        writeScopeV2(w, r.scope);
+        Integer scId = r.scope == Scope.ANY ? Integer.valueOf(0) : scopeIds.get(r.scope);
+        w.writeVarInt(scId == null ? 0 : scId);
     }
 
-    private static Rule readRuleV2(BinReader r, String[] sources, int evidenceLen) throws IOException {
+    private static Rule readRuleV3(BinReader r, String[] sources, Scope[] scopes, int evidenceLen) throws IOException {
         int mask = r.readInt();
         int evStart = r.readVarInt();
         int evLen = r.readVarInt();
@@ -922,85 +1272,130 @@ final class FilterRules {
         } else {
             throw new IOException("Invalid pattern type");
         }
-        Scope scope = readScopeV2(r);
+        int scIdx = r.readVarInt();
+        if (scIdx < 0 || scIdx >= scopes.length) throw new IOException("Invalid scope index");
+        Scope scope = scopes[scIdx];
         return new Rule(pattern, scope, mask, source, evStart, evEnd);
     }
 
-    private static void writeScopeV2(BinWriter w, Scope s) {
-        if (s == Scope.ANY) {
-            w.writeByte(0);
-            return;
-        }
-        w.writeByte(1);
-        w.writeVarInt(s.include.length);
-        for (int i = 0; i < s.include.length; i++) w.writeStr(s.include[i]);
-        w.writeVarInt(s.exclude.length);
-        for (int i = 0; i < s.exclude.length; i++) w.writeStr(s.exclude[i]);
-    }
-
-    private static Scope readScopeV2(BinReader r) throws IOException {
-        int flag = r.readUnsignedByte();
-        if (flag == 0) return Scope.ANY;
-        if (flag != 1) throw new IOException("Invalid scope flag");
-        int incLen = r.readVarInt();
-        if (incLen < 0 || incLen > 4096) throw new IOException("Invalid scope include");
-        String[] inc = incLen == 0 ? Scope.EMPTY : new String[incLen];
-        for (int i = 0; i < incLen; i++) {
-            inc[i] = r.readStr();
-            if (inc[i] == null) throw new IOException("Null scope include");
-        }
-        int excLen = r.readVarInt();
-        if (excLen < 0 || excLen > 4096) throw new IOException("Invalid scope exclude");
-        String[] exc = excLen == 0 ? Scope.EMPTY : new String[excLen];
-        for (int i = 0; i < excLen; i++) {
-            exc[i] = r.readStr();
-            if (exc[i] == null) throw new IOException("Null scope exclude");
-        }
-        return new Scope(inc, exc);
-    }
-
-    private static void writeRuleHostTableV2(BinWriter w, HostTable table, Map<String, Integer> sourceIds) {
+    private static void writeRuleHostTableV3(BinWriter w, HostTable table, Map<String, Integer> sourceIds,
+                                             Map<Scope, Integer> scopeIds) {
         w.writeVarInt(table.size);
         for (int i = 0; i < table.keys.length; i++) {
             String k = table.keys[i];
             if (k == null) continue;
-            w.writeStr(k);
-            Object v = table.values[i];
-            if (v instanceof Rule) {
-                w.writeVarInt(1);
-                writeRuleV2(w, (Rule) v, sourceIds);
-            } else {
-                Rule[] arr = (Rule[]) v;
-                w.writeVarInt(arr.length);
-                for (int j = 0; j < arr.length; j++) writeRuleV2(w, arr[j], sourceIds);
-            }
+            writeRuleHostEntryV3(w, k, table.values[i], sourceIds, scopeIds);
         }
     }
 
-    private static HostTable readRuleHostTableV2(BinReader r, String[] sources, int evidenceLen) throws IOException {
+    private static void writeRuleHostTableSplitV3(BinWriter wA, BinWriter wB, HostTable table,
+                                                  Map<String, Integer> sourceIds, Map<Scope, Integer> scopeIds) {
+        int half = table.size >>> 1;
+        int rest = table.size - half;
+        wA.writeVarInt(half);
+        wB.writeVarInt(rest);
+        int written = 0;
+        for (int i = 0; i < table.keys.length; i++) {
+            String k = table.keys[i];
+            if (k == null) continue;
+            BinWriter target = (written < half) ? wA : wB;
+            writeRuleHostEntryV3(target, k, table.values[i], sourceIds, scopeIds);
+            written++;
+        }
+    }
+
+    private static void writeRuleHostEntryV3(BinWriter w, String k, Object v,
+                                             Map<String, Integer> sourceIds, Map<Scope, Integer> scopeIds) {
+        w.writeStr(k);
+        if (v instanceof Rule) {
+            Rule rule = (Rule) v;
+            if (rule.pattern == null && rule.scope == Scope.ANY) {
+                w.writeVarInt(0);
+                w.writeInt(rule.mask);
+                w.writeVarInt(rule.evidenceStart);
+                w.writeVarInt(rule.evidenceEnd - rule.evidenceStart);
+                Integer srcId = rule.source == null ? null : sourceIds.get(rule.source);
+                w.writeByte(srcId == null || srcId >= 255 ? 0xFF : srcId);
+            } else {
+                w.writeVarInt(1);
+                writeRuleV3(w, rule, sourceIds, scopeIds);
+            }
+        } else if (v instanceof RuleBucket) {
+            RuleBucket rb = (RuleBucket) v;
+            int total = rb.globalAllows.length + rb.scopedAllows.length + rb.globalBlocks.length + rb.scopedBlocks.length;
+            w.writeVarInt(total);
+            for (int j = 0; j < rb.globalAllows.length; j++) writeRuleV3(w, rb.globalAllows[j], sourceIds, scopeIds);
+            for (int j = 0; j < rb.scopedAllows.length; j++) writeRuleV3(w, rb.scopedAllows[j], sourceIds, scopeIds);
+            for (int j = 0; j < rb.globalBlocks.length; j++) writeRuleV3(w, rb.globalBlocks[j], sourceIds, scopeIds);
+            for (int j = 0; j < rb.scopedBlocks.length; j++) writeRuleV3(w, rb.scopedBlocks[j], sourceIds, scopeIds);
+        } else {
+            Rule[] arr = (Rule[]) v;
+            w.writeVarInt(arr.length);
+            for (int j = 0; j < arr.length; j++) writeRuleV3(w, arr[j], sourceIds, scopeIds);
+        }
+    }
+
+    private static final class DecodedChunk {
+        final String[] keys;
+        final int[] rawHashes;
+        final Object[] vals;
+        final int count;
+        DecodedChunk(String[] keys, int[] rawHashes, Object[] vals, int count) {
+            this.keys = keys;
+            this.rawHashes = rawHashes;
+            this.vals = vals;
+            this.count = count;
+        }
+    }
+
+    private static DecodedChunk readRuleChunkV3(BinReader r, String[] sources, Scope[] scopes,
+                                                int evidenceLen, boolean bucketize) throws IOException {
         int count = r.readVarInt();
-        if (count < 0 || count > MAX_BINARY_ITEMS) throw new IOException("Invalid host table");
-        if (count == 0) return HostTable.EMPTY;
-        HostTable table = new HostTable(count);
+        if (count < 0 || count > MAX_BINARY_ITEMS) throw new IOException("Invalid host chunk");
+        String[] keys = new String[count];
+        int[] rawHashes = new int[count];
+        Object[] vals = new Object[count];
         for (int i = 0; i < count; i++) {
-            String key = r.readStr();
+            String key = r.readHostStrWithRevHash();
             if (key == null) throw new IOException("Missing host key");
+            keys[i] = key;
+            rawHashes[i] = r.lastRevHash;
             int n = r.readVarInt();
-            if (n < 1 || n > 65536) throw new IOException("Invalid bucket length");
-            Object val;
-            if (n == 1) {
-                val = readRuleV2(r, sources, evidenceLen);
+            if (n < 0 || n > 65536) throw new IOException("Invalid bucket length");
+            if (n == 0) {
+                int mask = r.readInt();
+                int evStart = r.readVarInt();
+                int evLen = r.readVarInt();
+                if (evStart < 0 || evLen < 0 || (long) evStart + evLen > evidenceLen) {
+                    throw new IOException("Invalid evidence span");
+                }
+                int srcIdx = r.readUnsignedByte();
+                if (srcIdx != 0xFF && srcIdx >= sources.length) throw new IOException("Invalid source index");
+                vals[i] = new Rule(null, Scope.ANY, mask, srcIdx == 0xFF ? null : sources[srcIdx], evStart, evStart + evLen);
+            } else if (n == 1) {
+                vals[i] = readRuleV3(r, sources, scopes, evidenceLen);
             } else {
                 Rule[] arr = new Rule[n];
-                for (int j = 0; j < n; j++) arr[j] = readRuleV2(r, sources, evidenceLen);
-                val = arr;
+                for (int j = 0; j < n; j++) arr[j] = readRuleV3(r, sources, scopes, evidenceLen);
+                vals[i] = bucketize ? RuleBucket.from(arr) : arr;
             }
-            table.putDirect(key, val);
+        }
+        return new DecodedChunk(keys, rawHashes, vals, count);
+    }
+
+    private static HostTable readRuleHostTableV3(BinReader r, String[] sources, Scope[] scopes, int evidenceLen,
+                                                 boolean bucketize) throws IOException {
+        DecodedChunk chunk = readRuleChunkV3(r, sources, scopes, evidenceLen, bucketize);
+        if (chunk.count == 0) return HostTable.EMPTY;
+        HostTable table = new HostTable(chunk.count);
+        for (int i = 0; i < chunk.count; i++) {
+            table.putDirectWithRawHash(chunk.keys[i], chunk.rawHashes[i], chunk.vals[i]);
         }
         return table;
     }
 
-    private static void writeFragmentIndexV2(BinWriter w, FragmentIndex idx, Map<String, Integer> sourceIds) {
+    private static void writeFragmentIndexV3(BinWriter w, FragmentIndex idx, Map<String, Integer> sourceIds,
+                                             Map<Scope, Integer> scopeIds) {
         w.writeVarInt(idx.size);
         for (int i = 0; i < idx.values.length; i++) {
             Object v = idx.values[i];
@@ -1008,16 +1403,17 @@ final class FilterRules {
             w.writeLong(idx.keys[i]);
             if (v instanceof Rule) {
                 w.writeVarInt(1);
-                writeRuleV2(w, (Rule) v, sourceIds);
+                writeRuleV3(w, (Rule) v, sourceIds, scopeIds);
             } else {
                 Rule[] arr = (Rule[]) v;
                 w.writeVarInt(arr.length);
-                for (int j = 0; j < arr.length; j++) writeRuleV2(w, arr[j], sourceIds);
+                for (int j = 0; j < arr.length; j++) writeRuleV3(w, arr[j], sourceIds, scopeIds);
             }
         }
     }
 
-    private static FragmentIndex readFragmentIndexV2(BinReader r, String[] sources, int evidenceLen) throws IOException {
+    private static FragmentIndex readFragmentIndexV3(BinReader r, String[] sources, Scope[] scopes, int evidenceLen)
+            throws IOException {
         int count = r.readVarInt();
         if (count < 0 || count > MAX_BINARY_ITEMS) throw new IOException("Invalid fragment index");
         if (count == 0) return FragmentIndex.EMPTY;
@@ -1028,10 +1424,10 @@ final class FilterRules {
             if (n < 1 || n > 65536) throw new IOException("Invalid fragment bucket");
             Object val;
             if (n == 1) {
-                val = readRuleV2(r, sources, evidenceLen);
+                val = readRuleV3(r, sources, scopes, evidenceLen);
             } else {
                 Rule[] arr = new Rule[n];
-                for (int j = 0; j < n; j++) arr[j] = readRuleV2(r, sources, evidenceLen);
+                for (int j = 0; j < n; j++) arr[j] = readRuleV3(r, sources, scopes, evidenceLen);
                 val = arr;
             }
             index.putDirect(key, val);
@@ -1039,7 +1435,7 @@ final class FilterRules {
         return index;
     }
 
-    private static void writeCosmeticHostTableV2(BinWriter w, HostTable table) {
+    private static void writeCosmeticHostTableV3(BinWriter w, HostTable table, Map<Scope, Integer> scopeIds) {
         w.writeVarInt(table.size);
         for (int i = 0; i < table.keys.length; i++) {
             String k = table.keys[i];
@@ -1048,49 +1444,53 @@ final class FilterRules {
             Object v = table.values[i];
             if (v instanceof Cosmetic) {
                 w.writeVarInt(1);
-                writeCosmeticV2(w, (Cosmetic) v);
+                writeCosmeticV3(w, (Cosmetic) v, scopeIds);
             } else {
                 Cosmetic[] arr = (Cosmetic[]) v;
                 w.writeVarInt(arr.length);
-                for (int j = 0; j < arr.length; j++) writeCosmeticV2(w, arr[j]);
+                for (int j = 0; j < arr.length; j++) writeCosmeticV3(w, arr[j], scopeIds);
             }
         }
     }
 
-    private static void writeCosmeticV2(BinWriter w, Cosmetic c) {
+    private static void writeCosmeticV3(BinWriter w, Cosmetic c, Map<Scope, Integer> scopeIds) {
         w.writeByte(c.allow ? 1 : 0);
         w.writeStr(c.selector);
-        writeScopeV2(w, c.scope);
+        Integer scId = c.scope == Scope.ANY ? Integer.valueOf(0) : scopeIds.get(c.scope);
+        w.writeVarInt(scId == null ? 0 : scId);
     }
 
-    private static HostTable readCosmeticHostTableV2(BinReader r) throws IOException {
+    private static HostTable readCosmeticHostTableV3(BinReader r, Scope[] scopes) throws IOException {
         int count = r.readVarInt();
         if (count < 0 || count > MAX_BINARY_ITEMS) throw new IOException("Invalid cosmetic table");
         if (count == 0) return HostTable.EMPTY;
         HostTable table = new HostTable(count);
         for (int i = 0; i < count; i++) {
-            String key = r.readStr();
+            String key = r.readHostStrWithRevHash();
             if (key == null) throw new IOException("Missing cosmetic host key");
+            int rawRevHash = r.lastRevHash;
             int n = r.readVarInt();
             if (n < 1 || n > 65536) throw new IOException("Invalid cosmetic bucket");
             Object val;
             if (n == 1) {
-                val = readCosmeticV2(r);
+                val = readCosmeticV3(r, scopes);
             } else {
                 Cosmetic[] arr = new Cosmetic[n];
-                for (int j = 0; j < n; j++) arr[j] = readCosmeticV2(r);
+                for (int j = 0; j < n; j++) arr[j] = readCosmeticV3(r, scopes);
                 val = arr;
             }
-            table.putDirect(key, val);
+            table.putDirectWithRawHash(key, rawRevHash, val);
         }
         return table;
     }
 
-    private static Cosmetic readCosmeticV2(BinReader r) throws IOException {
+    private static Cosmetic readCosmeticV3(BinReader r, Scope[] scopes) throws IOException {
         boolean allow = r.readUnsignedByte() != 0;
         String selector = r.readStr();
         if (selector == null) throw new IOException("Missing cosmetic selector");
-        Scope scope = readScopeV2(r);
+        int scIdx = r.readVarInt();
+        if (scIdx < 0 || scIdx >= scopes.length) throw new IOException("Invalid cosmetic scope index");
+        Scope scope = scopes[scIdx];
         return new Cosmetic(scope, selector, allow);
     }
 
@@ -1191,7 +1591,7 @@ final class FilterRules {
             keys = new String[cap];
             values = new Object[cap];
             hashes = new int[cap];
-            int bWords = Math.max(8, Math.min(2048, nextPow2(Math.max(8, expectedSize >>> 2))));
+            int bWords = Math.max(8, Math.min(8192, nextPow2(Math.max(8, expectedSize >>> 2))));
             bloom = new long[bWords];
             bloomWordMask = bWords - 1;
             size = expectedSize;
@@ -1202,7 +1602,7 @@ final class FilterRules {
             this.keys = keys;
             this.values = values;
             this.hashes = new int[keys.length];
-            int bWords = Math.max(8, Math.min(2048, nextPow2(Math.max(8, size >>> 2))));
+            int bWords = Math.max(8, Math.min(8192, nextPow2(Math.max(8, size >>> 2))));
             this.bloom = new long[bWords];
             this.bloomWordMask = bWords - 1;
             this.size = size;
@@ -1210,9 +1610,9 @@ final class FilterRules {
             for (int i = 0; i < keys.length; i++) {
                 String k = keys[i];
                 if (k == null) continue;
-                int h = mix32(hashRange(k, 0, k.length()));
+                int h = mix32(revHashRange(k, 0, k.length()));
                 this.hashes[i] = h;
-                long check = (1L << (h >>> 11)) | (1L << (h >>> 17));
+                long check = (1L << (h >>> 13)) | (1L << (h >>> 19));
                 this.bloom[h & this.bloomWordMask] |= check;
             }
         }
@@ -1220,8 +1620,12 @@ final class FilterRules {
         boolean isEmpty() { return size == 0; }
 
         void putDirect(String key, Object val) {
-            int h = mix32(hashRange(key, 0, key.length()));
-            long check = (1L << (h >>> 11)) | (1L << (h >>> 17));
+            putDirectWithRawHash(key, revHashRange(key, 0, key.length()), val);
+        }
+
+        void putDirectWithRawHash(String key, int rawRevHash, Object val) {
+            int h = mix32(rawRevHash);
+            long check = (1L << (h >>> 13)) | (1L << (h >>> 19));
             bloom[h & bloomWordMask] |= check;
             int slot = h & mask;
             while (keys[slot] != null) slot = (slot + 1) & mask;
@@ -1232,15 +1636,35 @@ final class FilterRules {
 
         Object get(String host, int start) {
             if (size == 0) return null;
+            return getWithHash(host, start, revHashRange(host, start, host.length()));
+        }
+
+        Object getWithHash(String host, int start, int rawRevHash) {
+            if (size == 0) return null;
             int len = host.length() - start;
-            int h = mix32(hashRange(host, start, host.length()));
-            long check = (1L << (h >>> 11)) | (1L << (h >>> 17));
+            int h = mix32(rawRevHash);
+            long check = (1L << (h >>> 13)) | (1L << (h >>> 19));
             if ((bloom[h & bloomWordMask] & check) != check) return null;
             int slot = h & mask;
             for (;;) {
                 String k = keys[slot];
                 if (k == null) return null;
                 if (hashes[slot] == h && k.length() == len && host.regionMatches(start, k, 0, len)) return values[slot];
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        Object getIgnoreCaseWithHash(String host, int start, int rawLowerRevHash) {
+            if (size == 0) return null;
+            int len = host.length() - start;
+            int h = mix32(rawLowerRevHash);
+            long check = (1L << (h >>> 13)) | (1L << (h >>> 19));
+            if ((bloom[h & bloomWordMask] & check) != check) return null;
+            int slot = h & mask;
+            for (;;) {
+                String k = keys[slot];
+                if (k == null) return null;
+                if (hashes[slot] == h && k.length() == len && equalsAsciiLower(host, start, k)) return values[slot];
                 slot = (slot + 1) & mask;
             }
         }
@@ -1259,7 +1683,7 @@ final class FilterRules {
             void add(String key, Object value) {
                 if ((size + 1) * 2 >= keys.length) grow();
                 int mask = keys.length - 1;
-                int slot = mix32(hashRange(key, 0, key.length())) & mask;
+                int slot = mix32(revHashRange(key, 0, key.length())) & mask;
                 for (;;) {
                     String k = keys[slot];
                     if (k == null) {
@@ -1288,7 +1712,7 @@ final class FilterRules {
 
             int findSlot(String key) {
                 int mask = keys.length - 1;
-                int slot = mix32(hashRange(key, 0, key.length())) & mask;
+                int slot = mix32(revHashRange(key, 0, key.length())) & mask;
                 for (;;) {
                     String k = keys[slot];
                     if (k == null) return -1;
@@ -1305,7 +1729,7 @@ final class FilterRules {
                 size--;
                 int next = (slot + 1) & mask;
                 while (keys[next] != null) {
-                    int ideal = mix32(hashRange(keys[next], 0, keys[next].length())) & mask;
+                    int ideal = mix32(revHashRange(keys[next], 0, keys[next].length())) & mask;
                     if (((next - ideal) & mask) >= ((next - slot) & mask)) {
                         keys[slot] = keys[next];
                         values[slot] = values[next];
@@ -1326,7 +1750,7 @@ final class FilterRules {
                 for (int i = 0; i < oldK.length; i++) {
                     String k = oldK[i];
                     if (k == null) continue;
-                    int slot = mix32(hashRange(k, 0, k.length())) & mask;
+                    int slot = mix32(revHashRange(k, 0, k.length())) & mask;
                     while (keys[slot] != null) slot = (slot + 1) & mask;
                     keys[slot] = k;
                     values[slot] = oldV[i];
@@ -1334,13 +1758,26 @@ final class FilterRules {
             }
 
             HostTable buildRules() {
+                return buildRules(false);
+            }
+
+            HostTable buildHostRules() {
+                return buildRules(true);
+            }
+
+            private HostTable buildRules(boolean bucketize) {
                 if (size == 0) return EMPTY;
                 for (int i = 0; i < values.length; i++) {
                     Object v = values[i];
                     if (v instanceof ArrayList) {
                         @SuppressWarnings("unchecked")
                         ArrayList<Rule> list = (ArrayList<Rule>) v;
-                        values[i] = list.size() == 1 ? list.get(0) : list.toArray(new Rule[0]);
+                        if (list.size() == 1) {
+                            values[i] = list.get(0);
+                        } else {
+                            Rule[] arr = list.toArray(new Rule[0]);
+                            values[i] = bucketize ? RuleBucket.from(arr) : arr;
+                        }
                     }
                 }
                 return new HostTable(keys, values, size);
@@ -1364,6 +1801,8 @@ final class FilterRules {
     private static final class FragmentIndex {
         static final FragmentIndex EMPTY = new FragmentIndex();
         final long[] bloom;
+        final byte[] shift;
+        final boolean twoGramShift;
         final long[] keys;
         final Object[] values;
         final int size;
@@ -1372,6 +1811,8 @@ final class FilterRules {
 
         private FragmentIndex() {
             bloom = new long[0];
+            shift = new byte[0];
+            twoGramShift = true;
             keys = new long[0];
             values = new Object[0];
             size = 0;
@@ -1381,9 +1822,18 @@ final class FilterRules {
 
         FragmentIndex(int expectedSize) {
             int cap = nextPow2(Math.max(16, expectedSize * 2));
-            int bloomWords = Math.max(16, Math.min(512, cap >>> 2));
+            // Keep fragment bloom tightly L1D-resident (<= 16 KB = 2048 longs) with ~8% fill (<0.6% FP)
+            int bloomWords = Math.max(16, Math.min(2048, nextPow2(Math.max(16, expectedSize >>> 1))));
             bloom = new long[bloomWords];
             bloomWordMask = bloomWords - 1;
+            twoGramShift = expectedSize <= 512;
+            if (twoGramShift) {
+                shift = new byte[1024];
+                Arrays.fill(shift, (byte) 4);
+            } else {
+                shift = new byte[32768];
+                Arrays.fill(shift, (byte) 3);
+            }
             keys = new long[cap];
             values = new Object[cap];
             size = expectedSize;
@@ -1393,17 +1843,36 @@ final class FilterRules {
         boolean isEmpty() { return size == 0; }
 
         void putDirect(long code, Object value) {
-            long mixed = mix64(code);
-            long check = (1L << (int) (mixed >>> 16)) | (1L << (int) (mixed >>> 22));
-            bloom[(int) mixed & bloomWordMask] |= check;
-            int slot = (int) (mixed >>> 28) & tableMask;
+            long fib = (code ^ (code >>> 17)) * 0x9E3779B97F4A7C15L;
+            long check = (1L << (int) (fib >>> 58)) | (1L << (int) (fib >>> 52));
+            bloom[(int) (fib >>> 40) & bloomWordMask] |= check;
+            int b0 = (int) ((code >>> 32) & 255);
+            int b1 = (int) ((code >>> 24) & 255);
+            int b2 = (int) ((code >>> 16) & 255);
+            int b3 = (int) ((code >>> 8) & 255);
+            int b4 = (int) (code & 255);
+            if (twoGramShift) {
+                updateMin(shift, ((b0 & 31) << 5) | (b1 & 31), 3);
+                updateMin(shift, ((b1 & 31) << 5) | (b2 & 31), 2);
+                updateMin(shift, ((b2 & 31) << 5) | (b3 & 31), 1);
+                shift[((b3 & 31) << 5) | (b4 & 31)] = 0;
+            } else {
+                updateMin(shift, ((b0 & 31) << 10) | ((b1 & 31) << 5) | (b2 & 31), 2);
+                updateMin(shift, ((b1 & 31) << 10) | ((b2 & 31) << 5) | (b3 & 31), 1);
+                shift[((b2 & 31) << 10) | ((b3 & 31) << 5) | (b4 & 31)] = 0;
+            }
+            int slot = (int) (fib >>> 24) & tableMask;
             while (values[slot] != null) slot = (slot + 1) & tableMask;
             keys[slot] = code;
             values[slot] = value;
         }
 
-        Object getAfterBloom(long code, long mixed) {
-            int slot = (int) (mixed >>> 28) & tableMask;
+        private static void updateMin(byte[] table, int idx, int val) {
+            if (table[idx] > val) table[idx] = (byte) val;
+        }
+
+        Object getAfterBloom(long code, long fib) {
+            int slot = (int) (fib >>> 24) & tableMask;
             for (;;) {
                 Object v = values[slot];
                 if (v == null) return null;
@@ -1688,7 +2157,7 @@ final class FilterRules {
             FragmentIndex blockIndex = buildFragmentIndex(blockFrags);
             FragmentIndex allowIndex = buildFragmentIndex(allowFrags);
             return new FilterRules(
-                    hosts.buildRules(),
+                    hosts.buildHostRules(),
                     pageExceptions.buildRules(),
                     cosmetics.buildCosmetics(),
                     blockIndex,
@@ -2091,10 +2560,20 @@ final class FilterRules {
         static final String[] EMPTY = new String[0];
         static final Scope ANY = new Scope(EMPTY, EMPTY);
         final String[] include, exclude;
+        private final StringSet includeSet;
+        private final StringSet excludeSet;
 
         Scope(String[] include, String[] exclude) {
             this.include = include;
             this.exclude = exclude;
+            this.includeSet = include.length >= 6 ? buildDomainSet(include) : null;
+            this.excludeSet = exclude.length >= 6 ? buildDomainSet(exclude) : null;
+        }
+
+        private static StringSet buildDomainSet(String[] domains) {
+            StringSet.Builder b = new StringSet.Builder(domains.length);
+            for (int i = 0; i < domains.length; i++) b.add(domains[i]);
+            return b.build();
         }
 
         static Scope parse(String value, int start, int end, char delimiter) {
@@ -2147,10 +2626,53 @@ final class FilterRules {
         }
 
         boolean applies(String host) {
-            for (int i = 0; i < exclude.length; i++) if (onDomain(host, exclude[i])) return false;
+            if (excludeSet != null) {
+                if (containsAnySuffixIgnoreCase(excludeSet, host)) return false;
+            } else {
+                for (int i = 0; i < exclude.length; i++) if (onDomain(host, exclude[i])) return false;
+            }
             if (include.length == 0) return true;
+            if (includeSet != null) {
+                return containsAnySuffixIgnoreCase(includeSet, host);
+            }
             for (int i = 0; i < include.length; i++) if (onDomain(host, include[i])) return true;
             return false;
+        }
+
+        private static boolean containsAnySuffixIgnoreCase(StringSet set, String host) {
+            if (host == null || host.isEmpty()) return false;
+            int len = host.length();
+            for (int start = 0; ; ) {
+                int segLen = len - start;
+                int h = 0;
+                for (int i = start; i < len; i++) {
+                    char c = host.charAt(i);
+                    if (c >= 'A' && c <= 'Z') c = (char) (c | 32);
+                    h = 31 * h + c;
+                }
+                int slot = mix32(h) & (set.keys.length - 1);
+                for (;;) {
+                    String k = set.keys[slot];
+                    if (k == null) break;
+                    if (k.length() == segLen && equalsAsciiLower(host, start, k)) return true;
+                    slot = (slot + 1) & (set.keys.length - 1);
+                }
+                int dot = host.indexOf('.', start);
+                if (dot < 0) break;
+                start = dot + 1;
+            }
+            return false;
+        }
+
+        @Override public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof Scope)) return false;
+            Scope other = (Scope) o;
+            return Arrays.equals(include, other.include) && Arrays.equals(exclude, other.exclude);
+        }
+
+        @Override public int hashCode() {
+            return 31 * Arrays.hashCode(include) + Arrays.hashCode(exclude);
         }
     }
 
@@ -2331,6 +2853,116 @@ final class FilterRules {
             this.selector = selector;
             this.allow = allow;
         }
+    }
+
+    private static final class RuleBucket {
+        static final Rule[] EMPTY_RULES = new Rule[0];
+        final Rule[] globalAllows;
+        final Rule[] scopedAllows;
+        final Rule[] globalBlocks;
+        final Rule[] scopedBlocks;
+        final long scopedAllowMask;
+        final long scopedBlockMask;
+        final HostTable scopedAllowIndex;
+        final HostTable scopedBlockIndex;
+
+        private RuleBucket(Rule[] globalAllows, Rule[] scopedAllows, Rule[] globalBlocks, Rule[] scopedBlocks,
+                           long scopedAllowMask, long scopedBlockMask,
+                           HostTable scopedAllowIndex, HostTable scopedBlockIndex) {
+            this.globalAllows = globalAllows;
+            this.scopedAllows = scopedAllows;
+            this.globalBlocks = globalBlocks;
+            this.scopedBlocks = scopedBlocks;
+            this.scopedAllowMask = scopedAllowMask;
+            this.scopedBlockMask = scopedBlockMask;
+            this.scopedAllowIndex = scopedAllowIndex;
+            this.scopedBlockIndex = scopedBlockIndex;
+        }
+
+        static RuleBucket from(Rule[] rules) {
+            int ga = 0, sa = 0, gb = 0, sb = 0;
+            for (int i = 0; i < rules.length; i++) {
+                Rule r = rules[i];
+                boolean scoped = r.scope.include.length > 0;
+                if (r.isAllow()) { if (scoped) sa++; else ga++; }
+                else { if (scoped) sb++; else gb++; }
+            }
+            Rule[] globalAllows = ga == 0 ? EMPTY_RULES : new Rule[ga];
+            Rule[] scopedAllows = sa == 0 ? EMPTY_RULES : new Rule[sa];
+            Rule[] globalBlocks = gb == 0 ? EMPTY_RULES : new Rule[gb];
+            Rule[] scopedBlocks = sb == 0 ? EMPTY_RULES : new Rule[sb];
+            long allowMask = 0L;
+            long blockMask = 0L;
+            int allowIncDomains = 0;
+            int blockIncDomains = 0;
+            int igA = 0, isA = 0, igB = 0, isB = 0;
+            for (int pass = 0; pass < 2; pass++) {
+                for (int i = 0; i < rules.length; i++) {
+                    Rule r = rules[i];
+                    if (r.isAllow()) {
+                        if (pass != 0) continue;
+                        if (r.scope.include.length > 0) {
+                            scopedAllows[isA++] = r;
+                            allowIncDomains += r.scope.include.length;
+                            for (int k = 0; k < r.scope.include.length; k++) {
+                                allowMask |= scopeBit(r.scope.include[k]);
+                            }
+                        } else {
+                            globalAllows[igA++] = r;
+                        }
+                    } else {
+                        boolean pure = (r.pattern == null);
+                        if ((pass == 0) != pure) continue;
+                        if (r.scope.include.length > 0) {
+                            scopedBlocks[isB++] = r;
+                            blockIncDomains += r.scope.include.length;
+                            for (int k = 0; k < r.scope.include.length; k++) {
+                                blockMask |= scopeBit(r.scope.include[k]);
+                            }
+                        } else {
+                            globalBlocks[igB++] = r;
+                        }
+                    }
+                }
+            }
+            HostTable allowIdx = allowIncDomains >= 8 ? buildScopedIndex(scopedAllows, allowIncDomains) : null;
+            HostTable blockIdx = blockIncDomains >= 8 ? buildScopedIndex(scopedBlocks, blockIncDomains) : null;
+            return new RuleBucket(globalAllows, scopedAllows, globalBlocks, scopedBlocks,
+                    allowMask, blockMask, allowIdx, blockIdx);
+        }
+
+        private static HostTable buildScopedIndex(Rule[] rules, int totalDomains) {
+            HostTable.Builder b = new HostTable.Builder(Math.max(16, totalDomains * 2));
+            for (int i = 0; i < rules.length; i++) {
+                Rule r = rules[i];
+                String[] inc = r.scope.include;
+                for (int k = 0; k < inc.length; k++) {
+                    b.add(inc[k], r);
+                }
+            }
+            return b.buildRules();
+        }
+    }
+
+    private static long scopeBit(String domain) {
+        int h = mix32(revHashRange(domain, 0, domain.length()));
+        return 1L << (h & 63);
+    }
+
+    /** Zero-false-negative 64-bit Bloom bitmask of all dot-separated suffixes of a host (case-insensitive). */
+    private static long hostSuffixBloomMask(String host) {
+        if (host == null || host.isEmpty()) return ~0L;
+        long mask = 0L;
+        int h = 0;
+        for (int i = host.length() - 1; i >= 0; i--) {
+            char c = host.charAt(i);
+            if (c >= 'A' && c <= 'Z') c = (char) (c | 32);
+            h = 31 * h + c;
+            if (i == 0 || host.charAt(i - 1) == '.') {
+                mask |= (1L << (mix32(h) & 63));
+            }
+        }
+        return mask == 0L ? 1L : mask;
     }
 
     // --- Pattern Compiler (zero java.util.regex.Pattern) ---
@@ -2571,6 +3203,12 @@ final class FilterRules {
     private static int hashRange(String s, int start, int end) {
         int h = 0;
         for (int i = start; i < end; i++) h = 31 * h + s.charAt(i);
+        return h;
+    }
+
+    private static int revHashRange(String s, int start, int end) {
+        int h = 0;
+        for (int i = end - 1; i >= start; i--) h = 31 * h + s.charAt(i);
         return h;
     }
 

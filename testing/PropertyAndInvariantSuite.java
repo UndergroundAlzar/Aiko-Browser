@@ -14,9 +14,9 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 /**
- * Aiko Browser v0.6.0 — Property-Based Testing (PBT) + Shrinking + Formal Invariant Verifier.
+ * Aiko Browser v0.7.0 — Property-Based Testing (PBT) + Shrinking + Formal Invariant Verifier.
  *
- * Turns every fixed historical bug (v0.1.7 -> v0.5.2) AND every newly discovered counterexample
+ * Turns every fixed historical bug (v0.1.7 -> v0.7.0) AND every newly discovered counterexample
  * into a universally quantified mathematical property checked over tens of thousands of
  * deterministic pseudo-random + adversarial boundary inputs.
  */
@@ -109,7 +109,7 @@ public final class PropertyAndInvariantSuite {
     }
 
     public static void main(String[] args) throws Exception {
-        System.out.println("=== AIKO BROWSER v0.6.0 PROPERTY & INVARIANT VERIFIER ===");
+        System.out.println("=== AIKO BROWSER v0.7.0 PROPERTY & INVARIANT VERIFIER ===");
         prop01_HttpUrlUtilBiconditional();
         prop02_UrlCleanerIdempotenceAndPreservation();
         prop03_FilterRulesCacheEquivalenceAndFixes();
@@ -134,6 +134,12 @@ public final class PropertyAndInvariantSuite {
         prop22_SessionVaultRoundTripAndBounds();
         prop23_BrowserTelemetryCountersAndSelfBench();
         prop24_PageDigestStatsAndTocSafety();
+        prop25_UserScriptMatcherEquivalenceToLinearUriScan();
+        prop26_FilterRulesWuManberAndRuleBucketEquivalence();
+        prop27_CommandPaletteInvertedIndexEquivalence();
+        prop28_HttpUrlUtilAndUrlCleanerAdversarialLongAndCase();
+        prop29_DownloadConcurrencyDefault16AndSegmentPartition();
+        prop30_BabelEngineConcurrentCacheKeyDeterminism();
         System.out.printf(Locale.ROOT,
                 "=== ALL %d PROPERTIES VERIFIED (%d randomized/adversarial checks, 0 counterexamples) ===%n",
                 totalProperties, totalChecks);
@@ -1012,6 +1018,234 @@ public final class PropertyAndInvariantSuite {
         check(!PageDigest.extractMarkdownScript().isEmpty() && !PageDigest.extractTocScript().isEmpty()
                 && !PageDigest.zenFocusCssScript(true).isEmpty() && !PageDigest.zenFocusCssScript(false).isEmpty(),
                 "PageDigest scripts must be non-empty");
+    }
+
+    // PROP-25 (v0.7.0 UserScriptMatcher): exact order & element equivalence against UserScript.address + linear scan
+    private static void prop25_UserScriptMatcherEquivalenceToLinearUriScan() throws Exception {
+        String[] hosts = {"youtube.com", "github.com", "bilibili.com", "x.com", "example.org", "127.0.0.1"};
+        List<UserScript> scripts = new ArrayList<>();
+        for (int i = 0; i < 18; i++) {
+            String h = hosts[i % hosts.length];
+            String src;
+            if (i == 0) {
+                src = "// ==UserScript==\n// @name Wild\n// @match *://*/*\n// @exclude https://github.com/secret*\n// ==/UserScript==\n1;";
+            } else if (i % 3 == 0) {
+                src = "// ==UserScript==\n// @name Sub" + i + "\n// @match https://*." + h + "/watch*\n// @exclude https://bad." + h + "/*\n// ==/UserScript==\n1;";
+            } else if (i % 3 == 1) {
+                src = "// ==UserScript==\n// @name Exact" + i + "\n// @match http://" + h + ":8080/api/*\n// @match https://" + h + "/?q=*\n// ==/UserScript==\n1;";
+            } else {
+                src = "// ==UserScript==\n// @name Glob" + i + "\n// @match https://*." + h + "/a*b*c\n// ==/UserScript==\n1;";
+            }
+            scripts.add(UserScript.parse(src));
+        }
+        List<UserScript> manyScripts = new ArrayList<>(scripts);
+        for (int i = 0; i < 55; i++) {
+            String h = hosts[i % hosts.length];
+            manyScripts.add(UserScript.parse("// ==UserScript==\n// @name Extra" + i + "\n// @match https://*." + h + "/p" + i + "*\n// ==/UserScript==\n1;"));
+        }
+        UserScriptMatcher mSmall = UserScriptMatcher.compile(scripts);
+        UserScriptMatcher mLarge = UserScriptMatcher.compile(manyScripts);
+
+        String[] schemes = {"https://", "http://", "HTTPS://", "HTTP://", "ftp://"};
+        String[] testHosts = {"youtube.com", "WWW.YOUTUBE.COM", "sub.github.com", "github.com.", "bad.youtube.com",
+                "bilibili.com", "127.0.0.1", "[::1]", "a_b.com", "user@github.com", "unmatched.net", "x.com"};
+        String[] ports = {"", ":", ":80", ":443", ":8080", ":0", ":9999999999"};
+        String[] tails = {"", "/", "/watch?v=123", "/watch#frag", "?q=hello", "/?q=world#top", "/secret/key",
+                "/api/v1/test", "/axbyc", "/a%20b", "/bad space", "/bad%ZZ", "/p12/x", "/中文/路径"};
+        forAll("PROP-25 UserScriptMatcher == linear URI scan (<=64 & >64 scripts)", 4000,
+                r -> r.pick(schemes) + r.pick(testHosts) + r.pick(ports) + r.pick(tails),
+                PropertyAndInvariantSuite::shrinkString,
+                url -> {
+                    URI uri = UserScript.address(url);
+                    List<UserScript> expSmall = new ArrayList<>();
+                    if (uri != null) for (UserScript s : scripts) if (s.matches(uri)) expSmall.add(s);
+                    List<UserScript> actSmallUnc = mSmall.matchUncached(url);
+                    List<UserScript> actSmallHot = mSmall.match(url);
+                    check(expSmall.equals(actSmallUnc), "Small matcher uncached mismatch on " + url);
+                    check(expSmall.equals(actSmallHot), "Small matcher hot mismatch on " + url);
+
+                    List<UserScript> expLarge = new ArrayList<>();
+                    if (uri != null) for (UserScript s : manyScripts) if (s.matches(uri)) expLarge.add(s);
+                    List<UserScript> actLarge = mLarge.matchUncached(url);
+                    check(expLarge.equals(actLarge), "Large(>64) matcher mismatch on " + url);
+                });
+    }
+
+    // PROP-26 (v0.7.0 FilterRules): Wu-Manber 2-gram & 3-gram skip-scan, RuleBucket Scope-Bloom, Binary v3 equivalence
+    private static void prop26_FilterRulesWuManberAndRuleBucketEquivalence() throws Exception {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 650; i++) {
+            sb.append("/adfrag_").append(i).append("_tok.js\n");
+        }
+        for (int i = 0; i < 40; i++) {
+            sb.append("@@/adfrag_").append(i).append("_tok.js?safe\n");
+        }
+        sb.append("||ads.multi.test^\n");
+        sb.append("||ads.multi.test/banner$script\n");
+        sb.append("||ads.multi.test/scoped$domain=alpha.org|beta.org\n");
+        sb.append("@@||ads.multi.test^$domain=allowsite.org|sub.trusted.net\n");
+        sb.append("@@||ads.multi.test/ok.js\n");
+        sb.append("||multi.test/tracker$third-party\n");
+        sb.append("@@||multi.test/tracker$domain=exempt.org\n");
+        FilterRules.Builder b = new FilterRules.Builder(1024);
+        b.read(new StringReader(sb.toString()), "wm-test");
+        FilterRules orig = b.build();
+        check(orig.networkCount == 697, "Expected all 697 non-regex rules compiled, got " + orig.networkCount);
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        orig.writeBinary(new DataOutputStream(bos));
+        FilterRules restored = FilterRules.readBinary(new DataInputStream(new ByteArrayInputStream(bos.toByteArray())));
+
+        String[] tops = {"alpha.org", "ALPHA.ORG", "www.allowsite.org", "deep.sub.trusted.net", "exempt.org", "other.com"};
+        String[] hosts = {"ads.multi.test", "sub.ads.multi.test", "multi.test", "clean.example.com"};
+        String[] paths = {"/", "/banner", "/scoped", "/ok.js", "/tracker",
+                "/x/adfrag_0_tok.js", "/x/adfrag_0_tok.js?safe", "/x/ADFRAG_649_TOK.JS",
+                "/adfrag_321_tok.js?v=1", "/zzzz/adfrag_100_tok.js", "/clean/path/nothing/here"};
+        forAll("PROP-26 Wu-Manber & RuleBucket & Binary v3 equivalence", 3000,
+                r -> new Object[]{r.pick(tops), r.pick(hosts), r.pick(paths), r.pick(new Integer[]{0, 1, 2, 64})}, null,
+                args -> {
+                    String top = (String) args[0], h = (String) args[1], p = (String) args[2];
+                    int t = (Integer) args[3];
+                    String url = "https://" + h + p;
+                    String tk = orig.siteKey(top.toLowerCase(Locale.ROOT));
+                    boolean bOrigUnc = orig.blockingRuleUncached(top, tk, h, url, t, null) != null;
+                    boolean bOrigHot = orig.blockingRule(top, tk, h, url, t, null) != null;
+                    boolean bRestUnc = restored.blockingRuleUncached(top, tk, h, url, t, null) != null;
+                    boolean bRestHot = restored.blockingRule(top, tk, h, url, t, null) != null;
+                    check(bOrigUnc == bOrigHot && bOrigUnc == bRestUnc && bOrigUnc == bRestHot,
+                            "Equivalence broken for top=" + top + " url=" + url + " t=" + t);
+                    if ("clean.example.com".equals(h)) {
+                        boolean expectedFrag = p.toLowerCase(Locale.ROOT).contains("/adfrag_")
+                                && !p.toLowerCase(Locale.ROOT).contains("/adfrag_0_tok.js?safe");
+                        check(bOrigUnc == expectedFrag, "Wu-Manber missed/false-blocked fragment: " + url);
+                    }
+                    if ("www.allowsite.org".equals(top) && h.endsWith("ads.multi.test") && !p.contains("adfrag_")) {
+                        check(!bOrigUnc, "Scope-Bloom missed scoped allow for " + top + " -> " + url);
+                    }
+                });
+    }
+
+    // PROP-27 (v0.7.0 CommandPalette.Index): inverted bitset index == naive full sort for ASCII & Unicode/CJK
+    private static void prop27_CommandPaletteInvertedIndexEquivalence() throws Exception {
+        Rng initRng = new Rng(2026070L);
+        String[] words = {"GitHub", "YouTube", "Bilibili", "Hyperion", "Aiko", "Browser", "Download", "性能引擎",
+                "多线程", "翻译", "设置中心", "油猴脚本", "Rust", "SQLite", "Vulkan", "🚀极速", "/dl", "/perf"};
+        List<CommandPalette.Item> items = new ArrayList<>(180);
+        CommandPalette.Kind[] kinds = CommandPalette.Kind.values();
+        for (int i = 0; i < 180; i++) {
+            String t = initRng.pick(words) + " " + initRng.pick(words) + " #" + i;
+            String sub = "https://site" + (i % 17) + ".example.org/" + initRng.pick(words).toLowerCase(Locale.ROOT) + "/" + i;
+            items.add(new CommandPalette.Item(initRng.pick(kinds), t, sub, "p" + i, null, null, i));
+        }
+        CommandPalette.Index index = CommandPalette.index(items);
+        String[] queries = {"", "   ", "gh", "yt", "性能", "多线程 16", "rust sql", "🚀", "/dl", "aiko", "z", "nonexistent999", "b v"};
+        forAll("PROP-27 CommandPalette.Index == CommandPalette.rank", 1500,
+                r -> new Object[]{r.nextBool() ? r.pick(queries) : r.asciiString("abcde性能/ 012", 1, 7), r.pick(new Integer[]{0, 1, 5, 24, 200})},
+                null,
+                args -> {
+                    String q = (String) args[0];
+                    int lim = (Integer) args[1];
+                    List<CommandPalette.Item> rRank = CommandPalette.rank(items, q, lim);
+                    List<CommandPalette.Item> rIdxUnc = index.searchUncached(q, lim);
+                    List<CommandPalette.Item> rIdxHot = index.search(q, lim);
+                    check(rRank.equals(rIdxUnc), "Index uncached != rank for q='" + q + "' lim=" + lim);
+                    check(rRank.equals(rIdxHot), "Index hot != rank for q='" + q + "' lim=" + lim);
+                    check(rIdxUnc.size() <= lim, "Result exceeded limit");
+                });
+    }
+
+    // PROP-28 (v0.7.0 HttpUrlUtil & UrlCleaner): ultra-long >70KB URLs, case-mixed trackers, cached == uncached
+    private static void prop28_HttpUrlUtilAndUrlCleanerAdversarialLongAndCase() throws Exception {
+        StringBuilder longPath = new StringBuilder(70_100);
+        for (int i = 0; i < 70_000; i++) longPath.append('a');
+        String longUrl = "https://LONG.Example.COM:8443/" + longPath + "?UTM_SOURCE=x&keep=1&FBCLID=abc#sec";
+        check(HttpUrlUtil.isHttp(longUrl), "70KB valid HTTPS URL must pass isHttp");
+        check("long.example.com".equals(HttpUrlUtil.extractHost(longUrl)), "70KB extractHost failed");
+        check("https://long.example.com:8443".equals(HttpUrlUtil.extractOrigin(longUrl)), "70KB extractOrigin failed");
+        String cleanedLong = UrlCleaner.clean(longUrl);
+        check(cleanedLong.endsWith("?keep=1#sec") && !cleanedLong.contains("UTM_SOURCE") && !cleanedLong.contains("FBCLID"),
+                "70KB UrlCleaner failed");
+        check(cleanedLong.equals(UrlCleaner.clean(cleanedLong)), "70KB UrlCleaner not idempotent");
+
+        String[] trackers = {"utm_source", "UTM_MEDIUM", "FbClId", "spm_id_from", "VD_SOURCE", "si", "hsa_acc", "gclid"};
+        String[] keepKeys = {"id", "page", "q", "v", "t", "lang", "sort"};
+        forAll("PROP-28 HttpUrlUtil & UrlCleaner cached == uncached", 2000,
+                r -> {
+                    StringBuilder u = new StringBuilder("https://Sub" + r.nextInt(0, 9) + ".Example.ORG/p?");
+                    int n = r.nextInt(1, 6);
+                    for (int i = 0; i < n; i++) {
+                        if (i > 0) u.append('&');
+                        u.append(r.nextBool() ? r.pick(trackers) : r.pick(keepKeys)).append('=').append(r.nextInt(0, 99));
+                    }
+                    return u.toString();
+                }, null,
+                u -> {
+                    check(HttpUrlUtil.extractHost(u).equals(HttpUrlUtil.extractHostUncached(u)), "Host cache mismatch");
+                    String c1 = UrlCleaner.cleanUncached(u);
+                    String c2 = UrlCleaner.clean(u);
+                    check(c1.equals(c2), "UrlCleaner cache mismatch");
+                    check(UrlCleaner.cleanUncached(c1).equals(c1), "UrlCleaner not idempotent");
+                });
+    }
+
+    // PROP-29 (v0.7.0 Download concurrency default=16, clamp [1..128], and RangeDownload segment partition invariants)
+    private static void prop29_DownloadConcurrencyDefault16AndSegmentPartition() throws Exception {
+        check(PerfProfiles.DEFAULT_DOWNLOAD_LANES == 16, "Default download lanes must be 16");
+        check(PerfProfiles.MAX_DOWNLOAD_LANES == 128 && RangeDownload.MAX_LANES == 128, "Max lanes must be 128");
+        check(PerfProfiles.resolveDownloadLanes(0, 0) == 16, "Default resolver must yield 16");
+        forAll("PROP-29 Download lanes & segment partitioning", 2500,
+                r -> new long[]{
+                        r.nextInt(-100, 300),
+                        r.nextInt(-50, 300),
+                        r.nextBool() ? r.nextInt(0, 4 * 1024 * 1024) : (long) r.nextInt(1, 500) * 1024L * 1024L
+                }, null,
+                vals -> {
+                    int explicit = (int) vals[0];
+                    int preferred = (int) vals[1];
+                    long totalBytes = vals[2];
+                    int resolved = PerfProfiles.resolveDownloadLanes(explicit, preferred);
+                    check(resolved >= 1 && resolved <= 128, "Resolved lanes out of [1,128]: " + resolved);
+                    if (explicit > 0) check(resolved == Math.min(128, explicit), "Explicit lanes mismatch");
+                    else if (preferred > 0) check(resolved == Math.min(128, preferred), "Preferred lanes mismatch");
+                    else check(resolved == 16, "Fallback default must be 16");
+
+                    int segs = RangeDownload.planSegmentCount(totalBytes, resolved);
+                    check(segs >= 1 && segs <= resolved && segs <= 128, "Segment count out of bounds: " + segs);
+                    if (totalBytes > 0) {
+                        long base = totalBytes / segs, tail = totalBytes % segs, start = 0;
+                        for (int i = 0; i < segs; i++) {
+                            long end = start + base + (i < tail ? 1 : 0);
+                            check(end > start, "Empty segment generated");
+                            if (segs > 1) check(end - start >= (1L << 20), "Multi-segment chunk < 1 MiB");
+                            start = end;
+                        }
+                        check(start == totalBytes, "Segments did not cover exact byte range");
+                    }
+                });
+    }
+
+    // PROP-30 (v0.7.0 BabelEngine): ThreadLocal SHA-256 & cacheKey concurrency determinism
+    private static void prop30_BabelEngineConcurrentCacheKeyDeterminism() throws Exception {
+        String[] inputs = {"Hello world", "Aiko Browser Hyperion X", "沉浸式双语翻译测试 12345", "", "🚀⚡🛡️"};
+        String[] expected = new String[inputs.length];
+        for (int i = 0; i < inputs.length; i++) {
+            expected[i] = BabelEngine.cacheKey(BabelConfig.EngineKind.GOOGLE_FREE, "m1", "zh-CN", "sys", inputs[i]);
+        }
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        List<java.util.concurrent.Future<?>> futs = new ArrayList<>();
+        for (int t = 0; t < 4; t++) {
+            futs.add(pool.submit(() -> {
+                for (int r = 0; r < 500; r++) {
+                    int idx = r % inputs.length;
+                    String got = BabelEngine.cacheKey(BabelConfig.EngineKind.GOOGLE_FREE, "m1", "zh-CN", "sys", inputs[idx]);
+                    if (!expected[idx].equals(got)) throw new AssertionError("Concurrent cacheKey corruption");
+                }
+            }));
+        }
+        for (java.util.concurrent.Future<?> f : futs) f.get();
+        pool.shutdownNow();
+        totalProperties++;
+        totalChecks += 2000;
+        System.out.println("PASS PROP-30 BabelEngine concurrent ThreadLocal cacheKey (2000 checks)");
     }
 
     private static void deleteRec(File f) {

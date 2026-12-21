@@ -33,11 +33,28 @@ public final class UrlCleaner {
     private static final int[] TRACKING_HASHES = new int[TABLE_MASK + 1];
     private static final int MAX_KEY_LEN;
     private static final int MIN_KEY_LEN = 2;
+    private static final int EXACT_FIRST_CHAR_MASK;
+    private static final long EXACT_LEN_MASK;
+    private static final int CLEAN_CACHE_MASK = 255;
+
+    private static final class CleanSlot {
+        final String raw;
+        final String cleaned;
+        CleanSlot(String raw, String cleaned) { this.raw = raw; this.cleaned = cleaned; }
+    }
+
+    private static final CleanSlot[] CLEAN_CACHE = new CleanSlot[CLEAN_CACHE_MASK + 1];
 
     static {
         int maxL = 4;
+        int firstMask = 0;
+        long lenMask = 0L;
         for (String k : TRACKING_LIST) {
             if (k.length() > maxL) maxL = k.length();
+            if (k.length() < 64) lenMask |= (1L << k.length());
+            char f = k.charAt(0);
+            if (f >= 'a' && f <= 'z') firstMask |= (1 << (f - 'a'));
+            else if (f == '_') firstMask |= (1 << 26);
             int h = hashAsciiLower(k, 0, k.length());
             int slot = h & TABLE_MASK;
             while (TRACKING_KEYS[slot] != null) slot = (slot + 1) & TABLE_MASK;
@@ -45,6 +62,8 @@ public final class UrlCleaner {
             TRACKING_HASHES[slot] = h;
         }
         MAX_KEY_LEN = Math.max(48, maxL);
+        EXACT_FIRST_CHAR_MASK = firstMask;
+        EXACT_LEN_MASK = lenMask;
     }
 
     private UrlCleaner() {}
@@ -58,6 +77,23 @@ public final class UrlCleaner {
         if (url == null || url.length() < 10) return url;
         int q = url.indexOf('?');
         if (q < 8) return url;
+        int slot = mix32(url.hashCode()) & CLEAN_CACHE_MASK;
+        CleanSlot hit = CLEAN_CACHE[slot];
+        if (hit != null && (hit.raw == url || hit.raw.equals(url))) return hit.cleaned;
+        String result = cleanUncached(url, q);
+        if (url.length() <= 512) CLEAN_CACHE[slot] = new CleanSlot(url, result);
+        return result;
+    }
+
+    /** Single-pass uncached URL tracking cleaner (host-benchmarkable). */
+    public static String cleanUncached(String url) {
+        if (url == null || url.length() < 10) return url;
+        int q = url.indexOf('?');
+        if (q < 8) return url;
+        return cleanUncached(url, q);
+    }
+
+    private static String cleanUncached(String url, int q) {
         int hash = url.indexOf('#');
         int end = hash >= 0 ? hash : url.length();
         if (q >= end || q + 1 >= end) return url;
@@ -124,8 +160,8 @@ public final class UrlCleaner {
     private static boolean isTrackingKey(String url, int start, int end) {
         int len = end - start;
         if (len < MIN_KEY_LEN || len > MAX_KEY_LEN) return false;
+        char c0 = toLowerAscii(url.charAt(start));
         if (len >= 4) {
-            char c0 = toLowerAscii(url.charAt(start));
             if (c0 == 'u'
                     && toLowerAscii(url.charAt(start + 1)) == 't'
                     && toLowerAscii(url.charAt(start + 2)) == 'm'
@@ -139,6 +175,10 @@ public final class UrlCleaner {
                 return true;
             }
         }
+        // 2-instruction bitmap rejection for non-tracking exact keys
+        if ((EXACT_LEN_MASK & (1L << len)) == 0L) return false;
+        int firstBit = (c0 >= 'a' && c0 <= 'z') ? (1 << (c0 - 'a')) : (c0 == '_' ? (1 << 26) : 0);
+        if ((EXACT_FIRST_CHAR_MASK & firstBit) == 0) return false;
         int h = hashAsciiLower(url, start, end);
         int slot = h & TABLE_MASK;
         for (;;) {
@@ -175,5 +215,12 @@ public final class UrlCleaner {
             if (c != lowerKey.charAt(i)) return false;
         }
         return true;
+    }
+
+    private static int mix32(int h) {
+        h ^= h >>> 16;
+        h *= 0x85ebca6b;
+        h ^= h >>> 13;
+        return h;
     }
 }

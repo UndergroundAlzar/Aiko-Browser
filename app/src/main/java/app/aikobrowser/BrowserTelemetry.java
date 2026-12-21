@@ -83,21 +83,36 @@ public final class BrowserTelemetry {
         public final double uncachedNs;
         public final double hyperionHotNs;
         public final double cssHotNs;
+        public final double urlCleanHotNs;
+        public final double hostExtractHotNs;
         public final double speedup;
 
         public BenchReport(int activeRules, double uncachedNs, double hyperionHotNs, double cssHotNs) {
+            this(activeRules, uncachedNs, hyperionHotNs, cssHotNs, 0.0, 0.0);
+        }
+
+        public BenchReport(int activeRules, double uncachedNs, double hyperionHotNs, double cssHotNs,
+                           double urlCleanHotNs, double hostExtractHotNs) {
             this.activeRules = activeRules;
             this.uncachedNs = uncachedNs;
             this.hyperionHotNs = hyperionHotNs;
             this.cssHotNs = cssHotNs;
+            this.urlCleanHotNs = urlCleanHotNs;
+            this.hostExtractHotNs = hostExtractHotNs;
             this.speedup = uncachedNs / Math.max(0.5, hyperionHotNs);
         }
 
         public String formatSummary() {
             double opsPerSec = 1_000_000_000.0 / Math.max(1.0, hyperionHotNs);
-            return String.format(Locale.ROOT,
-                    "规则规模: %,d 条\n冷匹配均值: %.0f ns\nHyperion 热路径: %.1f ns (%.1fx 加速)\nCSS 查表热路径: %.1f ns\n理论峰值吞吐: %.1fM 次/秒",
+            String base = String.format(Locale.ROOT,
+                    "规则规模: %,d 条 (Wu-Manber + Scope-Bloom)\n冷匹配均值: %.0f ns\nHyperion X 热路径: %.1f ns (%.1fx 加速)\nCSS 查表热路径: %.1f ns\n理论峰值吞吐: %.1fM 次/秒",
                     activeRules, uncachedNs, hyperionHotNs, speedup, cssHotNs, opsPerSec / 1_000_000.0);
+            if (urlCleanHotNs > 0 && hostExtractHotNs > 0) {
+                base += String.format(Locale.ROOT,
+                        "\nURL 净化热路径: %.1f ns · 域名解析: %.1f ns",
+                        urlCleanHotNs, hostExtractHotNs);
+            }
+            return base;
         }
     }
 
@@ -142,8 +157,26 @@ public final class BrowserTelemetry {
             sink += rules.cssForSiteOnly(hosts[w % hosts.length]).length();
         }
         double cssNs = (System.nanoTime() - t2) / (double) hotIters;
+
+        String[] sampleClean = {
+                "https://www.bilibili.com/video/BV1xx411c7mD?spm_id_from=333&vd_source=abc&p=2",
+                "https://github.com/UndergroundAlzar/Aiko-Browser",
+                "https://x.com/user/status/123?utm_source=share&s=20",
+                "https://www.youtube.com/watch?v=abc&si=xyz&t=90"
+        };
+        for (int w = 0; w < 200; w++) {
+            String u = sampleClean[w & 3];
+            sink += UrlCleaner.clean(u).length() + HttpUrlUtil.extractHost(u).length();
+        }
+        long t3 = System.nanoTime();
+        for (int w = 0; w < hotIters; w++) sink += UrlCleaner.clean(sampleClean[w & 3]).length();
+        double cleanNs = (System.nanoTime() - t3) / (double) hotIters;
+        long t4 = System.nanoTime();
+        for (int w = 0; w < hotIters; w++) sink += HttpUrlUtil.extractHost(sampleClean[w & 3]).length();
+        double hostNs = (System.nanoTime() - t4) / (double) hotIters;
+
         if (sink == Integer.MIN_VALUE) System.out.print("");
-        return new BenchReport(rules.networkCount + rules.cosmeticCount, uncachedNs, hotNs, cssNs);
+        return new BenchReport(rules.networkCount + rules.cosmeticCount, uncachedNs, hotNs, cssNs, cleanNs, hostNs);
     }
 
     public static String formatBytes(long bytes) {
@@ -164,7 +197,7 @@ public final class BrowserTelemetry {
         root.setBackground(AikoTheme.card(AikoTheme.SURFACE, AikoTheme.STROKE, density, AikoTheme.dp(density, 20)));
 
         TextView title = new TextView(activity);
-        title.setText("🚀 Hyperion 实时态势舱");
+        title.setText("🚀 Hyperion X 实时态势舱");
         title.setTextColor(AikoTheme.TEXT);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         title.setTypeface(Typeface.DEFAULT_BOLD);

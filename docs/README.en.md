@@ -1,8 +1,8 @@
-# Aiko Browser 0.6.0
+# Aiko Browser 0.7.0
 
-Aiko Browser is a Java browser for Android 10 (API 29) and later. It uses the system WebView and a native Chinese-language interface, powered by the **Hyperion** filtering/search engine, bilingual translation, userscripts, universal Command Palette, named Tab Session Workspaces, Markdown/TOC page extraction, and 128-range resumable downloads.
+Aiko Browser is a Java browser for Android 10 (API 29) and later. It uses the system WebView and a native Chinese-language interface, powered by the **Hyperion X** engine (Wu-Manber skip-scan filtering, $O(1)$ scoped-rule routing, parallel binary cache v3, $O(1)$ userscript URL matcher, 64-bit inverted-bitset Command Palette), bilingual translation, named Tab Session Workspaces, Markdown/TOC extraction, and 16-lane default (1–128 adjustable) resumable downloads.
 
-[Download the v0.6.0 APK](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.6.0/Aiko-Browser-0.6.0.apk) · [SHA256SUMS.txt](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.6.0/SHA256SUMS.txt) · [Release notes](https://github.com/UndergroundAlzar/Aiko-Browser/releases/tag/v0.6.0) · [Invariants & Formal Proofs](INVARIANTS_AND_PROOFS.md) · [简体中文](../README.md)
+[Download the v0.7.0 APK](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.7.0/Aiko-Browser-0.7.0.apk) · [SHA256SUMS.txt](https://github.com/UndergroundAlzar/Aiko-Browser/releases/download/v0.7.0/SHA256SUMS.txt) · [Release notes](https://github.com/UndergroundAlzar/Aiko-Browser/releases/tag/v0.7.0) · [Invariants & Formal Proofs](INVARIANTS_AND_PROOFS.md) · [简体中文](../README.md)
 
 ## Features and controls
 
@@ -12,7 +12,7 @@ Aiko Browser is a Java browser for Android 10 (API 29) and later. It uses the sy
 | [Home and reading shelf](CUSTOMIZATION.md#home) | Native home and new tabs open with a single search field. In **主页与定制**, turn off **原生页仅显示搜索框** to show shortcuts and the reading shelf. Shelf entries can include an offline MHTML snapshot. |
 | [Babel translation](CUSTOMIZATION.md#babel) | Enter `/babel` for bilingual reading. On streaming pages, each changed paragraph waits for 240 ms of inactivity before translation. Stale replies are discarded. Choose from five display styles, translate selections or translate text in an input field. |
 | [Site filtering](CUSTOMIZATION.md#filtering) | Use the address-bar shield for per-site settings. Service Worker requests use site rules and exceptions when the source site is identifiable. Requests from an unknown source pass through. |
-| [Downloads](CUSTOMIZATION.md#downloads) | Files download one at a time in queue order. A single file can use up to 128 parallel byte ranges when the server supports them. Open **下载列表** for the active file, waiting files and the last 30 completions. |
+| [Downloads](CUSTOMIZATION.md#downloads) | Defaults to **16** parallel byte ranges and is adjustable from **1 to 128** anytime (Download Panel header pill, New Download quick presets, Settings Center, or `/dl`). Worker ranges reuse the resolved redirect target to eliminate redundant RTTs. |
 | [Display and preconnect](CUSTOMIZATION.md#performance) | On supported Android 12+ devices, short interaction windows sample actual UI-thread frame work for Android performance hints. HTTPS preconnect uses the installed WebView’s supported APIs. |
 | [Backup and restore](CUSTOMIZATION.md#backup) | Portable backups omit Babel API keys and extra request headers. Choose password encryption to migrate them. Restore supports older v1 backups and relocates available offline reading snapshots. |
 | [Userscripts and page tools](CUSTOMIZATION.md#tools) | Install scripts from a URL or a local file. The built-in developer tools inspect the DOM, console output and page requests. |

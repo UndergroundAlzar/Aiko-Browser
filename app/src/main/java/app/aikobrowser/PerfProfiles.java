@@ -34,6 +34,7 @@ public final class PerfProfiles {
     public static final int MIN_BFCACHE_PAGES = 0;
     public static final int MAX_BFCACHE_PAGES = 5;
     public static final int MIN_DOWNLOAD_LANES = 1;
+    public static final int DEFAULT_DOWNLOAD_LANES = 16;
     public static final int MAX_DOWNLOAD_LANES = 128;
     public static final int MAX_CUSTOM_PROFILES = 16;
 
@@ -41,6 +42,7 @@ public final class PerfProfiles {
     private static final String KEY_ACTIVE_ID = "active_id";
     private static final String KEY_CUSTOM_LIST = "custom_list";
     private static final String KEY_CLEAN_LINKS = "clean_links";
+    private static final String KEY_DEFAULT_DOWNLOAD_LANES = "default_download_lanes";
     private static final String LEGACY_DISPLAY_PREFS = "display_mode";
     private static final String LEGACY_DISPLAY_POLICY = "policy";
 
@@ -66,6 +68,7 @@ public final class PerfProfiles {
     });
 
     private static volatile Boolean cleanLinksCached;
+    private static volatile Integer defaultDownloadLanesCached;
 
     /** Immutable performance profile value object (pure Java, host-testable). */
     public static final class Profile {
@@ -251,6 +254,45 @@ public final class PerfProfiles {
                 .edit().putBoolean(KEY_CLEAN_LINKS, enabled).apply());
     }
 
+    /** Clamps a requested download concurrency count into [1, 128]. */
+    public static int clampDownloadLanes(int lanes) {
+        return Math.max(MIN_DOWNLOAD_LANES, Math.min(MAX_DOWNLOAD_LANES, lanes));
+    }
+
+    /**
+     * Pure-Java resolver for the effective download lane count:
+     * an explicit positive request overrides the user default; otherwise uses the clamped default (16 by default).
+     */
+    public static int resolveDownloadLanes(int explicitOrZero, int preferredDefault) {
+        int def = preferredDefault > 0 ? clampDownloadLanes(preferredDefault) : DEFAULT_DOWNLOAD_LANES;
+        return explicitOrZero > 0 ? clampDownloadLanes(explicitOrZero) : def;
+    }
+
+    /** Returns user's preferred default download concurrency (defaults to 16, adjustable 1..128). */
+    public static int getDefaultDownloadLanes(Context ctx) {
+        Integer cached = defaultDownloadLanesCached;
+        if (cached != null) return cached;
+        if (ctx == null) return DEFAULT_DOWNLOAD_LANES;
+        int raw = ctx.getApplicationContext()
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getInt(KEY_DEFAULT_DOWNLOAD_LANES, DEFAULT_DOWNLOAD_LANES);
+        int value = clampDownloadLanes(raw);
+        defaultDownloadLanesCached = value;
+        return value;
+    }
+
+    /** Updates user's preferred default download concurrency (1..128) and persists asynchronously. */
+    public static int setDefaultDownloadLanes(Context ctx, int lanes) {
+        int clamped = clampDownloadLanes(lanes);
+        defaultDownloadLanesCached = clamped;
+        if (ctx != null) {
+            final Context app = ctx.getApplicationContext();
+            IO.execute(() -> app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit().putInt(KEY_DEFAULT_DOWNLOAD_LANES, clamped).apply());
+        }
+        return clamped;
+    }
+
     /** Returns one of the three built-in presets (defaults to Balanced for unknown IDs). */
     public static Profile preset(String id) {
         if (ID_RAMPAGE.equals(id)) return PRESET_RAMPAGE;
@@ -370,6 +412,10 @@ public final class PerfProfiles {
             if (loaded) return;
             SharedPreferences sp = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             if (cleanLinksCached == null) cleanLinksCached = sp.getBoolean(KEY_CLEAN_LINKS, true);
+            if (defaultDownloadLanesCached == null) {
+                defaultDownloadLanesCached = clampDownloadLanes(
+                        sp.getInt(KEY_DEFAULT_DOWNLOAD_LANES, DEFAULT_DOWNLOAD_LANES));
+            }
 
             customs.clear();
             String rawList = sp.getString(KEY_CUSTOM_LIST, null);

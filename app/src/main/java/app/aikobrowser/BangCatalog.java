@@ -56,7 +56,7 @@ public final class BangCatalog {
 
     public enum SlashCmd {
         BABEL, DEVTOOLS, GALLERY, LONGSHOT, QR, BACKUP, UNLOCK, DARK, CLEAN, SETTINGS,
-        CMD, SESSIONS, TELEMETRY, MARKDOWN, TOC, FOCUS, NO_IMAGES
+        CMD, SESSIONS, TELEMETRY, MARKDOWN, TOC, FOCUS, NO_IMAGES, DOWNLOADS
     }
 
     private static final List<Entry> BUILTINS = Collections.unmodifiableList(Arrays.asList(
@@ -321,6 +321,11 @@ public final class BangCatalog {
             case "noimage":
             case "无图":
                 return SlashCmd.NO_IMAGES;
+            case "dl":
+            case "download":
+            case "downloads":
+            case "下载":
+                return SlashCmd.DOWNLOADS;
             default:
                 return null;
         }
@@ -346,6 +351,7 @@ public final class BangCatalog {
             case TOC: return "/toc · 页面章节目录大纲与阅读时长";
             case FOCUS: return "/focus · 禅意专注防干扰模式";
             case NO_IMAGES: return "/noimg · 极速省流无图模式";
+            case DOWNLOADS: return "/dl · 多线程下载管理器与并发设置";
             default: return "";
         }
     }

@@ -461,8 +461,37 @@ public final class UserScript {
 
     public boolean matches(URI url) {
         if (url == null || url.getUserInfo() != null || url.getHost() == null) return false;
-        for (UrlPattern rule : excludes) if (rule.matches(url)) return false;
-        for (UrlPattern rule : includes) if (rule.matches(url)) return true;
+        String scheme = url.getScheme();
+        int schemeKind;
+        if ("https".equalsIgnoreCase(scheme)) schemeKind = 2;
+        else if ("http".equalsIgnoreCase(scheme)) schemeKind = 1;
+        else return false;
+        String host = url.getHost().toLowerCase(Locale.ROOT);
+        if (host.endsWith(".")) host = host.substring(0, host.length() - 1);
+        int port = portFor(url);
+        String rawPath = url.getRawPath();
+        String rawQuery = url.getRawQuery();
+        for (int i = 0; i < excludes.size(); i++) {
+            if (excludes.get(i).matchesResolved(schemeKind, host, port, rawPath, rawQuery)) return false;
+        }
+        for (int i = 0; i < includes.size(); i++) {
+            if (includes.get(i).matchesResolved(schemeKind, host, port, rawPath, rawQuery)) return true;
+        }
+        return false;
+    }
+
+    boolean matchesFast(String url, int schemeKind, String lowerHost, int port,
+                        int pathStart, int pathEnd, int queryStart, int queryEnd) {
+        for (int i = 0; i < excludes.size(); i++) {
+            if (excludes.get(i).matchesSpan(url, schemeKind, lowerHost, port, pathStart, pathEnd, queryStart, queryEnd)) {
+                return false;
+            }
+        }
+        for (int i = 0; i < includes.size(); i++) {
+            if (includes.get(i).matchesSpan(url, schemeKind, lowerHost, port, pathStart, pathEnd, queryStart, queryEnd)) {
+                return true;
+            }
+        }
         return false;
     }
 
@@ -545,9 +574,19 @@ public final class UserScript {
     private static IllegalArgumentException invalid(String reason) { return new IllegalArgumentException(reason); }
 
     public static final class UrlPattern {
+        private static final int PATH_ANY = 0;
+        private static final int PATH_EXACT = 1;
+        private static final int PATH_PREFIX = 2;
+        private static final int PATH_GLOB = 3;
+
         public final String original, scheme, host, path;
         public final boolean subdomains, wildcardPort;
         public final int port;
+        final int schemeMask; // 1=http, 2=https, 3=both
+        final boolean anyHost;
+        private final int pathKind;
+        private final String pathLiteral;
+        private final String dotHost;
 
         private UrlPattern(String original, String scheme, String host, boolean subdomains,
                            int port, boolean wildcardPort, String path) {
@@ -558,6 +597,35 @@ public final class UserScript {
             this.port = port;
             this.wildcardPort = wildcardPort;
             this.path = path;
+            this.schemeMask = "*".equals(scheme) ? 3 : ("https".equals(scheme) ? 2 : 1);
+            this.anyHost = "*".equals(host);
+            this.dotHost = subdomains ? ("." + host) : null;
+            int star = path.indexOf('*');
+            if (star < 0) {
+                this.pathKind = PATH_EXACT;
+                this.pathLiteral = path;
+            } else {
+                boolean trailingOnly = true;
+                for (int i = star + 1; i < path.length(); i++) {
+                    if (path.charAt(i) != '*') {
+                        trailingOnly = false;
+                        break;
+                    }
+                }
+                if (trailingOnly) {
+                    String prefix = path.substring(0, star);
+                    if (prefix.isEmpty() || "/".equals(prefix)) {
+                        this.pathKind = PATH_ANY;
+                        this.pathLiteral = "";
+                    } else {
+                        this.pathKind = PATH_PREFIX;
+                        this.pathLiteral = prefix;
+                    }
+                } else {
+                    this.pathKind = PATH_GLOB;
+                    this.pathLiteral = path;
+                }
+            }
         }
 
         static UrlPattern parse(String value, String key) {
@@ -639,12 +707,105 @@ public final class UserScript {
                     || port != -1 && portFor(uri) != port) return false;
             String actual = uri.getHost().toLowerCase(Locale.ROOT);
             if (actual.endsWith(".")) actual = actual.substring(0, actual.length() - 1);
-            if (!host.equals("*") && !host.equals(actual) && !(subdomains && actual.endsWith("." + host))) return false;
-            String fragmentFree = uri.getRawPath();
-            if (fragmentFree.isEmpty()) fragmentFree = "/";
-            if (uri.getRawQuery() != null) fragmentFree += "?" + uri.getRawQuery();
-            return glob(path, fragmentFree);
+            return matchesResolved("https".equals(scheme) ? 2 : 1, actual, portFor(uri),
+                    uri.getRawPath(), uri.getRawQuery());
         }
+
+        boolean matchesResolved(int schemeKind, String actualHost, int actualPort,
+                                String rawPath, String rawQuery) {
+            if ((schemeMask & schemeKind) == 0) return false;
+            if (port != -1 && actualPort != port) return false;
+            if (!anyHost && !host.equals(actualHost) && !(subdomains && actualHost.endsWith(dotHost))) return false;
+            if (pathKind == PATH_ANY) return true;
+            String p = (rawPath == null || rawPath.isEmpty()) ? "/" : rawPath;
+            if (rawQuery == null) {
+                if (pathKind == PATH_EXACT) return pathLiteral.equals(p);
+                if (pathKind == PATH_PREFIX) return p.startsWith(pathLiteral);
+                return glob(path, p);
+            }
+            if (pathKind == PATH_PREFIX) {
+                int prefLen = pathLiteral.length();
+                int pLen = p.length();
+                if (prefLen <= pLen) return p.startsWith(pathLiteral);
+                int totalLen = pLen + 1 + rawQuery.length();
+                if (prefLen > totalLen) return false;
+                if (!pathLiteral.regionMatches(0, p, 0, pLen)) return false;
+                if (pathLiteral.charAt(pLen) != '?') return false;
+                return pathLiteral.regionMatches(pLen + 1, rawQuery, 0, prefLen - pLen - 1);
+            }
+            if (pathKind == PATH_EXACT) {
+                int pLen = p.length();
+                if (pathLiteral.length() != pLen + 1 + rawQuery.length()) return false;
+                return pathLiteral.regionMatches(0, p, 0, pLen)
+                        && pathLiteral.charAt(pLen) == '?'
+                        && pathLiteral.regionMatches(pLen + 1, rawQuery, 0, rawQuery.length());
+            }
+            return glob(path, p + "?" + rawQuery);
+        }
+
+        boolean matchesSpan(String url, int schemeKind, String actualHost, int actualPort,
+                            int pathStart, int pathEnd, int queryStart, int queryEnd) {
+            if ((schemeMask & schemeKind) == 0) return false;
+            if (port != -1 && actualPort != port) return false;
+            if (!anyHost && !host.equals(actualHost) && !(subdomains && actualHost.endsWith(dotHost))) return false;
+            if (pathKind == PATH_ANY) return true;
+            boolean hasPath = pathEnd > pathStart;
+            boolean hasQuery = queryStart >= 0;
+            if (hasPath) {
+                int spanEnd = hasQuery ? queryEnd : pathEnd;
+                int spanLen = spanEnd - pathStart;
+                if (pathKind == PATH_EXACT) {
+                    return pathLiteral.length() == spanLen
+                            && url.regionMatches(pathStart, pathLiteral, 0, spanLen);
+                }
+                if (pathKind == PATH_PREFIX) {
+                    int prefLen = pathLiteral.length();
+                    return spanLen >= prefLen
+                            && url.regionMatches(pathStart, pathLiteral, 0, prefLen);
+                }
+                return globRange(path, url, pathStart, spanEnd);
+            }
+            // Implicit "/" when URL omits path before end/query/fragment
+            if (!hasQuery) {
+                if (pathKind == PATH_EXACT || pathKind == PATH_PREFIX) return "/".equals(pathLiteral);
+                return glob(path, "/");
+            }
+            int qLen = queryEnd - queryStart;
+            int totalLen = 1 + qLen;
+            if (pathKind == PATH_EXACT) {
+                return pathLiteral.length() == totalLen
+                        && pathLiteral.charAt(0) == '/'
+                        && url.regionMatches(queryStart, pathLiteral, 1, qLen);
+            }
+            if (pathKind == PATH_PREFIX) {
+                int prefLen = pathLiteral.length();
+                return totalLen >= prefLen
+                        && pathLiteral.charAt(0) == '/'
+                        && url.regionMatches(queryStart, pathLiteral, 1, prefLen - 1);
+            }
+            return glob(path, "/" + url.substring(queryStart, queryEnd));
+        }
+    }
+
+    private static boolean globRange(String pattern, String text, int start, int end) {
+        int at = start, token = 0, star = -1, resume = start;
+        int pLen = pattern.length();
+        while (at < end) {
+            if (token < pLen && pattern.charAt(token) == '*') {
+                star = token++;
+                resume = at;
+            } else if (token < pLen && pattern.charAt(token) == text.charAt(at)) {
+                token++;
+                at++;
+            } else if (star >= 0) {
+                token = star + 1;
+                at = ++resume;
+            } else {
+                return false;
+            }
+        }
+        while (token < pLen && pattern.charAt(token) == '*') token++;
+        return token == pLen;
     }
 
     private static boolean glob(String pattern, String text) {

@@ -41,7 +41,7 @@ final class DownloadPanel {
     private int sniffedMediaCount;
     private Dialog dialog;
     private TextView file, status, metric, rate, remaining, threadBadge, peakRate, section, details,
-            priority, sniffButton, pause, cancel, finish;
+            lanesPill, priority, sniffButton, pause, cancel, finish;
     private View metricsRow, telemetryRow, segmentCard;
     private TextView queueLink;
     private android.app.AlertDialog queueDialog;
@@ -141,6 +141,18 @@ final class DownloadPanel {
             activity.toggleTransferPriority();
             render();
         });
+
+        lanesPill = label("", 12, AikoTheme.ACCENT_CYAN);
+        lanesPill.setTypeface(AikoTheme.MEDIUM);
+        lanesPill.setGravity(Gravity.CENTER);
+        lanesPill.setPadding(dp(10), dp(6), dp(10), dp(6));
+        lanesPill.setBackground(ripplePill(AikoTheme.PILL, 16, AikoTheme.STROKE_ACCENT));
+        AikoTheme.attachPressFeedback(lanesPill, 0.94f);
+        lanesPill.setOnClickListener(v -> activity.showDownloadConcurrencySheet(this::render));
+        LinearLayout.LayoutParams lanesPillLp = new LinearLayout.LayoutParams(-2, dp(32));
+        lanesPillLp.rightMargin = dp(8);
+        header.addView(lanesPill, lanesPillLp);
+
         header.addView(priority, new LinearLayout.LayoutParams(-2, dp(32)));
 
         // Primary job status card with live 128-thread speed sparkline
@@ -426,8 +438,10 @@ final class DownloadPanel {
         boolean activeTransfer = job != null && job.busy && !bodyComplete && !job.saving;
         boolean yielding = d != null && activeTransfer && DownloadService.PACER.yielding();
         boolean browserFirst = DownloadService.PACER.browserFirst();
+        int defaultLanes = PerfProfiles.getDefaultDownloadLanes(activity);
+        if (lanesPill != null) setText(lanesPill, "⚡ " + defaultLanes + "路");
         setText(file, job == null ? "还没有下载任务" : job.name);
-        setText(status, job == null ? "点新建，输入文件链接开始最高 128 路并行下载" : job.state
+        setText(status, job == null ? "点新建开始下载 · 当前默认 " + defaultLanes + " 路（可调 1–128 路）" : job.state
                 + (d == null || !activeTransfer ? "" : yielding ? " · 网页优先" : " · " + d.mode));
         if (job != null && job.finished) {
             if (!lastFinishedTint) {

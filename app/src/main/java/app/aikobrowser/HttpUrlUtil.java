@@ -5,6 +5,16 @@ import java.util.Locale;
 
 /** Zero-allocation HTTP(S) URL validation and fast host/origin extraction (pure Java). */
 public final class HttpUrlUtil {
+    private static final int HOST_CACHE_MASK = 255;
+
+    private static final class HostSlot {
+        final String url;
+        final String host;
+        HostSlot(String url, String host) { this.url = url; this.host = host; }
+    }
+
+    private static final HostSlot[] HOST_CACHE = new HostSlot[HOST_CACHE_MASK + 1];
+
     private HttpUrlUtil() {}
 
     /**
@@ -12,18 +22,35 @@ public final class HttpUrlUtil {
      * without allocating URL objects or throwing exceptions on invalid input.
      */
     public static boolean isHttp(String url) {
-        return parseAuthorityEnd(url, false) > 0;
+        return extractHostRangeEncoded(url, false) != 0L;
     }
 
     /** Returns normalized lowercase ASCII/punycode host, or "" if not a valid HTTP(S) URL. */
     public static String extractHost(String url) {
         if (url == null) return "";
-        int schemeEnd = schemePrefixLength(url, false);
-        if (schemeEnd < 0) return "";
-        int authEnd = validateAndFindAuthorityEnd(url, schemeEnd);
-        if (authEnd <= schemeEnd) return "";
-        int hostEnd = findHostEnd(url, schemeEnd, authEnd);
-        return normalizeHostRange(url, schemeEnd, hostEnd);
+        int len = url.length();
+        if (len < 8) return "";
+        int slot = mix32(url.hashCode()) & HOST_CACHE_MASK;
+        HostSlot hit = HOST_CACHE[slot];
+        if (hit != null && (hit.url == url || hit.url.equals(url))) return hit.host;
+        String host = extractHostUncached(url);
+        if (len <= 512) HOST_CACHE[slot] = new HostSlot(url, host);
+        return host;
+    }
+
+    /** Single-pass uncached host extraction (pure Java, host-benchmarkable). */
+    public static String extractHostUncached(String url) {
+        if (url == null) return "";
+        long packed = extractHostRangeEncoded(url, false);
+        if (packed == 0L) return "";
+        int start = (int) (packed & 0xFFFFL);
+        int end = (int) ((packed >>> 16) & 0xFFFFL);
+        int flags = (int) (packed >>> 32);
+        while (end > start && url.charAt(end - 1) == '.') end--;
+        if (end <= start) return "";
+        if ((flags & 3) == 0) return url.substring(start, end);
+        if ((flags & 2) == 0) return toLowerAsciiRange(url, start, end);
+        return normalizeIdnRange(url, start, end);
     }
 
     /**
@@ -32,30 +59,148 @@ public final class HttpUrlUtil {
      */
     public static String extractOrigin(String url) {
         if (url == null) return "";
-        int schemeEnd = schemePrefixLength(url, true);
-        if (schemeEnd < 0) return "";
-        int authEnd = validateAndFindAuthorityEnd(url, schemeEnd);
-        if (authEnd <= schemeEnd) return "";
-        int hostEnd = findHostEnd(url, schemeEnd, authEnd);
-        String host = normalizeHostRange(url, schemeEnd, hostEnd);
+        long packed = extractHostRangeEncoded(url, true);
+        if (packed == 0L) return "";
+        int start = (int) (packed & 0xFFFFL);
+        int hostEnd = (int) ((packed >>> 16) & 0xFFFFL);
+        int flags = (int) ((packed >>> 32) & 0xFFFFL);
+        int port = (int) ((packed >>> 48) & 0xFFFFL);
+        int trimEnd = hostEnd;
+        while (trimEnd > start && url.charAt(trimEnd - 1) == '.') trimEnd--;
+        if (trimEnd <= start) return "";
+        String host;
+        if ((flags & 3) == 0) host = url.substring(start, trimEnd);
+        else if ((flags & 2) == 0) host = toLowerAsciiRange(url, start, trimEnd);
+        else host = normalizeIdnRange(url, start, trimEnd);
         if (host.isEmpty()) return "";
-        int port = -1;
-        if (hostEnd < authEnd && url.charAt(hostEnd) == ':') {
-            int pStart = hostEnd + 1;
-            if (pStart < authEnd) {
-                port = parsePort(url, pStart, authEnd);
-                if (port <= 0) return "";
-            }
-        }
-        if (port < 0 || port == 443) return "https://" + host;
+        if (port == 0 || port == 443) return "https://" + host;
         return "https://" + host + ":" + port;
     }
 
-    private static int parseAuthorityEnd(String url, boolean httpsOnly) {
-        if (url == null) return -1;
-        int schemeEnd = schemePrefixLength(url, httpsOnly);
-        if (schemeEnd < 0) return -1;
-        return validateAndFindAuthorityEnd(url, schemeEnd);
+    /**
+     * Single-pass fused validator & authority parser.
+     * Returns 0L if invalid, otherwise packs:
+     *   bits 0..15  = hostStart (7 or 8)
+     *   bits 16..31 = hostEnd (<= 65535; falls back cleanly for >65535 via reject)
+     *   bits 32..47 = flags (bit0=hasUpper, bit1=hasNonAscii)
+     *   bits 48..63 = port (0 if omitted, 1..65535 if explicit)
+     */
+    private static long extractHostRangeEncoded(String url, boolean httpsOnly) {
+        if (url == null) return 0L;
+        int len = url.length();
+        if (len < 8) return 0L;
+        int authStart = schemePrefixLength(url, httpsOnly);
+        if (authStart < 0 || authStart >= len) return 0L;
+
+        char first = url.charAt(authStart);
+        int hostEnd;
+        int authEnd = len;
+        int port = 0;
+        int flags = 0;
+
+        if (first == '[') {
+            int close = -1;
+            int i = authStart + 1;
+            for (; i < len; i++) {
+                char c = url.charAt(i);
+                if (c <= 0x1F || c == 0x7F) return 0L;
+                if (c == ']') { close = i; break; }
+                if (c >= 'A' && c <= 'F') flags |= 1;
+                else if (!isIpv6CharLower(c)) return 0L;
+            }
+            if (close <= authStart + 1) return 0L;
+            hostEnd = close + 1;
+            int cur = hostEnd;
+            if (cur < len) {
+                char next = url.charAt(cur);
+                if (next == ':') {
+                    cur++;
+                    int pStart = cur;
+                    int pVal = 0;
+                    while (cur < len) {
+                        char c = url.charAt(cur);
+                        if (c == '/' || c == '?' || c == '#') break;
+                        if (c < '0' || c > '9') return 0L;
+                        pVal = pVal * 10 + (c - '0');
+                        if (pVal > 65535) return 0L;
+                        cur++;
+                    }
+                    if (cur > pStart) {
+                        if (pVal <= 0 || cur - pStart > 5) return 0L;
+                        port = pVal;
+                    }
+                    authEnd = cur;
+                } else if (next == '/' || next == '?' || next == '#') {
+                    authEnd = cur;
+                } else {
+                    return 0L;
+                }
+            }
+        } else {
+            int colon = -1;
+            boolean hasNonDot = false;
+            int pVal = 0;
+            int pDigits = 0;
+            int i = authStart;
+            for (; i < len; i++) {
+                char c = url.charAt(i);
+                if (c == '/' || c == '?' || c == '#') {
+                    authEnd = i;
+                    break;
+                }
+                if (c <= 0x1F || c == 0x7F) return 0L;
+                if (c == ':') {
+                    if (colon >= 0) return 0L;
+                    colon = i;
+                    continue;
+                }
+                if (colon < 0) {
+                    if (c >= 'a' && c <= 'z') {
+                        hasNonDot = true;
+                    } else if (c == '.') {
+                        // valid dot
+                    } else if (c >= '0' && c <= '9' || c == '-' || c == '_') {
+                        hasNonDot = true;
+                    } else if (c >= 'A' && c <= 'Z') {
+                        hasNonDot = true;
+                        flags |= 1;
+                    } else if (c > 0x7F) {
+                        if (Character.isWhitespace(c) || Character.isISOControl(c)) return 0L;
+                        hasNonDot = true;
+                        flags |= 2;
+                    } else {
+                        return 0L;
+                    }
+                } else {
+                    if (c < '0' || c > '9') return 0L;
+                    pDigits++;
+                    if (pDigits > 5) return 0L;
+                    pVal = pVal * 10 + (c - '0');
+                }
+            }
+            hostEnd = colon >= 0 ? colon : authEnd;
+            if (hostEnd <= authStart || !hasNonDot) return 0L;
+            if (colon >= 0 && pDigits > 0) {
+                if (pVal <= 0 || pVal > 65535) return 0L;
+                port = pVal;
+            }
+            if ((flags & 2) != 0) {
+                int tEnd = hostEnd;
+                while (tEnd > authStart && url.charAt(tEnd - 1) == '.') tEnd--;
+                if (tEnd <= authStart || normalizeIdnRange(url, authStart, tEnd).isEmpty()) return 0L;
+            }
+        }
+
+        // Validate tail has no control chars
+        if (hostEnd > 65535) return 0L;
+        for (int i = authEnd; i < len; i++) {
+            char c = url.charAt(i);
+            if (c <= 0x1F || c == 0x7F) return 0L;
+        }
+        return (long) authStart
+                | (((long) hostEnd) << 16)
+                | (((long) flags) << 32)
+                | (((long) port) << 48);
     }
 
     private static int schemePrefixLength(String url, boolean httpsOnly) {
@@ -78,124 +223,33 @@ public final class HttpUrlUtil {
         return (c4 == ':' && url.charAt(5) == '/' && url.charAt(6) == '/') ? 7 : -1;
     }
 
-    private static int validateAndFindAuthorityEnd(String url, int authStart) {
-        int len = url.length();
-        int authEnd = len;
-        for (int i = authStart; i < len; i++) {
-            char c = url.charAt(i);
-            if (c <= 0x1F || c == 0x7F) return -1;
-            if (authEnd == len && (c == '/' || c == '?' || c == '#')) {
-                authEnd = i;
-            }
-        }
-        if (authEnd <= authStart) return -1;
-
-        char first = url.charAt(authStart);
-        if (first == '[') {
-            int close = -1;
-            for (int i = authStart + 1; i < authEnd; i++) {
-                char c = url.charAt(i);
-                if (c == ']') {
-                    close = i;
-                    break;
-                }
-                if (!isIpv6Char(c)) return -1;
-            }
-            if (close <= authStart + 1) return -1;
-            int after = close + 1;
-            if (after < authEnd) {
-                if (url.charAt(after) != ':') return -1;
-                if (after + 1 < authEnd && parsePort(url, after + 1, authEnd) <= 0) return -1;
-            }
-            return authEnd;
-        }
-
-        int colon = -1;
-        for (int i = authStart; i < authEnd; i++) {
-            char c = url.charAt(i);
-            if (c == ':') {
-                if (colon >= 0) return -1;
-                colon = i;
-                continue;
-            }
-            if (colon < 0) {
-                if (!isHostChar(c)) return -1;
-            } else {
-                if (c < '0' || c > '9') return -1;
-            }
-        }
-        int hostEnd = colon >= 0 ? colon : authEnd;
-        if (hostEnd <= authStart) return -1;
-        boolean hasNonDot = false;
-        boolean hasNonAscii = false;
-        for (int i = authStart; i < hostEnd; i++) {
-            char c = url.charAt(i);
-            if (c != '.') hasNonDot = true;
-            if (c > 0x7F) hasNonAscii = true;
-        }
-        if (!hasNonDot) return -1;
-        if (hasNonAscii && normalizeHostRange(url, authStart, hostEnd).isEmpty()) return -1;
-        if (colon >= 0 && colon + 1 < authEnd && parsePort(url, colon + 1, authEnd) <= 0) {
-            return -1;
-        }
-        return authEnd;
+    private static boolean isIpv6CharLower(char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == ':' || c == '.';
     }
 
-    private static int findHostEnd(String url, int authStart, int authEnd) {
-        if (url.charAt(authStart) == '[') {
-            int close = url.indexOf(']', authStart + 1);
-            return close >= 0 && close < authEnd ? close + 1 : authEnd;
+    private static String toLowerAsciiRange(String url, int start, int end) {
+        int len = end - start;
+        char[] out = new char[len];
+        for (int i = 0; i < len; i++) {
+            char c = url.charAt(start + i);
+            out[i] = (c >= 'A' && c <= 'Z') ? (char) (c | 32) : c;
         }
-        for (int i = authStart; i < authEnd; i++) {
-            if (url.charAt(i) == ':') return i;
-        }
-        return authEnd;
+        return new String(out);
     }
 
-    private static int parsePort(String s, int start, int end) {
-        int digits = end - start;
-        if (digits <= 0 || digits > 5) return -1;
-        int port = 0;
-        for (int i = start; i < end; i++) {
-            char c = s.charAt(i);
-            if (c < '0' || c > '9') return -1;
-            port = port * 10 + (c - '0');
-        }
-        return port <= 65535 ? port : -1;
-    }
-
-    private static boolean isHostChar(char c) {
-        if (c > 0x7F) return !Character.isWhitespace(c) && !Character.isISOControl(c);
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return true;
-        return c == '.' || c == '-' || c == '_';
-    }
-
-    private static boolean isIpv6Char(char c) {
-        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-                || c == ':' || c == '.';
-    }
-
-    private static String normalizeHostRange(String url, int start, int end) {
-        while (end > start && url.charAt(end - 1) == '.') end--;
-        if (end <= start) return "";
-        boolean hasUpper = false;
-        boolean hasNonAscii = false;
-        for (int i = start; i < end; i++) {
-            char c = url.charAt(i);
-            if (c > 0x7F) {
-                hasNonAscii = true;
-                break;
-            }
-            if (c >= 'A' && c <= 'Z') hasUpper = true;
-        }
-        String raw = url.substring(start, end);
-        if (!hasUpper && !hasNonAscii) return raw;
-        if (!hasNonAscii) return raw.toLowerCase(Locale.ROOT);
+    private static String normalizeIdnRange(String url, int start, int end) {
         try {
-            String ascii = IDN.toASCII(raw);
+            String ascii = IDN.toASCII(url.substring(start, end));
             return ascii.toLowerCase(Locale.ROOT);
         } catch (IllegalArgumentException ignored) {
             return "";
         }
+    }
+
+    private static int mix32(int h) {
+        h ^= h >>> 16;
+        h *= 0x85ebca6b;
+        h ^= h >>> 13;
+        return h;
     }
 }

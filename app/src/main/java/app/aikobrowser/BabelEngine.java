@@ -316,10 +316,25 @@ public final class BabelEngine {
     private final ExecutorService subBatchExecutor;
     private final ConcurrencyGate gate = new ConcurrencyGate();
 
+    private static final char[] HEX_LOWER = "0123456789abcdef".toCharArray();
+    private static final ThreadLocal<MessageDigest> SHA256_LOCAL = ThreadLocal.withInitial(() -> {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            return null;
+        }
+    });
+
+    // Lock-free concurrent read shadow kept in strict 1:1 sync with the bounded LRU map
+    private final ConcurrentHashMap<String, String> fastCache = new ConcurrentHashMap<>(512);
     private final Map<String, String> cache = new LinkedHashMap<String, String>(256, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
-            return size() > MAX_CACHE_ENTRIES;
+            if (size() > MAX_CACHE_ENTRIES) {
+                fastCache.remove(eldest.getKey());
+                return true;
+            }
+            return false;
         }
     };
 
@@ -444,6 +459,7 @@ public final class BabelEngine {
     public void clearCache() {
         synchronized (cache) {
             cache.clear();
+            fastCache.clear();
         }
         googleUnreachableUntilMs = 0L;
     }
@@ -458,10 +474,7 @@ public final class BabelEngine {
     }
 
     public Stats getStats() {
-        int size;
-        synchronized (cache) {
-            size = cache.size();
-        }
+        int size = fastCache.size();
         return new Stats(
                 statCacheHits.get(),
                 statNetworkCalls.get(),
@@ -584,6 +597,7 @@ public final class BabelEngine {
         List<String> missTexts = new ArrayList<>();
         String[] cacheKeys = new String[n];
         int localCacheHits = 0;
+        String keyPrefix = cacheKeyPrefix(configuredEngine, modelId, target, promptHashKey);
 
         for (int i = 0; i < n; i++) {
             String raw = texts.get(i);
@@ -591,12 +605,9 @@ public final class BabelEngine {
                 results[i] = "";
                 continue;
             }
-            String key = cacheKey(configuredEngine, modelId, target, promptHashKey, raw);
+            String key = keyPrefix + sha256Short(raw, 24);
             cacheKeys[i] = key;
-            String cached;
-            synchronized (cache) {
-                cached = cache.get(key);
-            }
+            String cached = fastCache.get(key);
             if (cached != null) {
                 results[i] = cached;
                 localCacheHits++;
@@ -746,9 +757,11 @@ public final class BabelEngine {
                 if (translated != null && !translated.isEmpty()) {
                     synchronized (cache) {
                         cache.put(cacheKeys[origIdx], translated);
+                        fastCache.put(cacheKeys[origIdx], translated);
                         if (outcome.usedEngine != configuredEngine) {
                             String altKey = cacheKey(outcome.usedEngine, "", target, "", texts.get(origIdx));
                             cache.put(altKey, translated);
+                            fastCache.put(altKey, translated);
                         }
                     }
                 }
@@ -1699,6 +1712,19 @@ public final class BabelEngine {
     // Pure-Java Static Parsers, URL Normalizers, Batching & Hashing (Host-Testable)
     // =========================================================================
 
+    private static String cacheKeyPrefix(
+            BabelConfig.EngineKind engine,
+            String model,
+            String targetLang,
+            String stylePrompt
+    ) {
+        String e = engine == null ? "google_free" : engine.key;
+        String m = model == null ? "" : model;
+        String t = targetLang == null ? "zh-CN" : targetLang;
+        String pHash = (stylePrompt == null || stylePrompt.isEmpty()) ? "0" : sha256Short(stylePrompt, 12);
+        return e + "|" + m + "|" + t + "|" + pHash + "|";
+    }
+
     public static String cacheKey(
             BabelConfig.EngineKind engine,
             String model,
@@ -1706,29 +1732,24 @@ public final class BabelEngine {
             String stylePrompt,
             String text
     ) {
-        String e = engine == null ? "google_free" : engine.key;
-        String m = model == null ? "" : model;
-        String t = targetLang == null ? "zh-CN" : targetLang;
-        String pHash = (stylePrompt == null || stylePrompt.isEmpty()) ? "0" : sha256Short(stylePrompt, 12);
-        String txtHash = sha256Short(text == null ? "" : text, 24);
-        return e + "|" + m + "|" + t + "|" + pHash + "|" + txtHash;
+        return cacheKeyPrefix(engine, model, targetLang, stylePrompt)
+                + sha256Short(text == null ? "" : text, 24);
     }
 
     public static String sha256Short(String input, int hexChars) {
-        try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] digest = md.digest((input == null ? "" : input).getBytes(StandardCharsets.UTF_8));
-            char[] hex = "0123456789abcdef".toCharArray();
-            int len = Math.min(hexChars, digest.length * 2);
-            char[] out = new char[len];
-            for (int i = 0; i < len; i++) {
-                int b = digest[i / 2] & 0xFF;
-                out[i] = (i % 2 == 0) ? hex[b >>> 4] : hex[b & 0x0F];
-            }
-            return new String(out);
-        } catch (NoSuchAlgorithmException e) {
+        MessageDigest md = SHA256_LOCAL.get();
+        if (md == null) {
             return Integer.toHexString(input == null ? 0 : input.hashCode());
         }
+        md.reset();
+        byte[] digest = md.digest((input == null ? "" : input).getBytes(StandardCharsets.UTF_8));
+        int len = Math.min(hexChars, digest.length * 2);
+        char[] out = new char[len];
+        for (int i = 0; i < len; i++) {
+            int b = digest[i >>> 1] & 0xFF;
+            out[i] = ((i & 1) == 0) ? HEX_LOWER[b >>> 4] : HEX_LOWER[b & 0x0F];
+        }
+        return new String(out);
     }
 
     /** Partitions item indices into batches respecting both character and item count limits. */

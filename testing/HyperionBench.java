@@ -10,7 +10,7 @@ import java.util.zip.GZIPInputStream;
 
 /**
  * Side-by-side head-to-head benchmark comparing Aiko Browser v0.5.2 baseline algorithms
- * against v0.6.0 Hyperion engines in the same JVM process & warmup pass.
+ * against v0.7.0 Hyperion X engines in the same JVM process & warmup pass.
  */
 public final class HyperionBench {
     private static final String[] SEVEN_LISTS = {
@@ -37,7 +37,7 @@ public final class HyperionBench {
 
     public static void main(String[] args) throws Exception {
         Path filtersDir = Paths.get(args.length > 0 ? args[0] : "app/src/main/assets/filters");
-        System.out.println("=== AIKO BROWSER v0.6.0 HYPERION BENCHMARK SUITE ===");
+        System.out.println("=== AIKO BROWSER v0.7.0 HYPERION X BENCHMARK SUITE ===");
 
         FilterRules rules = loadAll7(filtersDir);
         System.out.printf(Locale.ROOT, "LOADED_7LISTS network=%d cosmetic=%d skipped=%d%n",
@@ -46,10 +46,13 @@ public final class HyperionBench {
         benchBlockingRule(rules);
         benchSiteKey(rules);
         benchCssLookup(rules);
+        benchBinaryCacheV3(rules);
+        benchUserScriptMatcher();
+        benchCommandPaletteIndex();
         benchUrlCleaner();
         benchBrowserLibrarySearch();
         benchQrEngine();
-        System.out.println("=== HYPERION BENCH COMPLETE ===");
+        System.out.println("=== HYPERION X BENCH COMPLETE ===");
     }
 
     private static FilterRules loadAll7(Path dir) throws Exception {
@@ -246,6 +249,107 @@ public final class HyperionBench {
         System.out.printf(Locale.ROOT,
                 "BENCH_URL_CLEANER legacy_ns=%.1f hyperion_ns=%.1f speedup=%.2fx sink=%d%n",
                 legacyNs, fastNs, legacyNs / Math.max(0.1, fastNs), sink);
+    }
+
+    private static void benchBinaryCacheV3(FilterRules rules) throws Exception {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(8 * 1024 * 1024);
+        long writeNs = 0, readNs = 0;
+        for (int i = 0; i < 4; i++) {
+            baos.reset();
+            long t0 = System.nanoTime();
+            rules.writeBinary(new DataOutputStream(baos));
+            writeNs = System.nanoTime() - t0;
+            byte[] bin = baos.toByteArray();
+            long t1 = System.nanoTime();
+            FilterRules loaded = FilterRules.readBinary(new DataInputStream(new ByteArrayInputStream(bin)));
+            readNs = System.nanoTime() - t1;
+            if (loaded.networkCount != rules.networkCount) throw new AssertionError("Binary v3 count mismatch");
+        }
+        double readMs = readNs / 1e6;
+        double writeMs = writeNs / 1e6;
+        System.out.printf(Locale.ROOT,
+                "BENCH_BINARY_CACHE_V3 size_mb=%.2f write_ms=%.2f read_ms=%.2f vs_v052_39.44ms=%.1fx%n",
+                baos.size() / (1024.0 * 1024.0), writeMs, readMs, 39.44 / Math.max(0.1, readMs));
+    }
+
+    private static void benchUserScriptMatcher() {
+        String[] hosts = {"youtube.com", "github.com", "bilibili.com", "x.com", "reddit.com", "zhihu.com", "weibo.cn", "wikipedia.org",
+                "baidu.com", "google.com", "taobao.com", "jd.com", "v2ex.com", "linux.do", "pixiv.net", "twitch.tv"};
+        List<UserScript> scripts = new ArrayList<>(32);
+        for (int i = 0; i < 32; i++) {
+            String h1 = hosts[i % hosts.length];
+            String h2 = hosts[(i + 5) % hosts.length];
+            scripts.add(UserScript.parse("// ==UserScript==\n// @name S" + i
+                    + "\n// @match https://*." + h1 + "/*\n// @match https://" + h2 + "/watch*\n// @exclude https://" + h1 + "/login*\n// ==/UserScript==\n1;"));
+        }
+        UserScriptMatcher matcher = UserScriptMatcher.compile(scripts);
+        String[] urls = {
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42",
+                "https://github.com/UndergroundAlzar/Aiko-Browser/releases",
+                "https://news.ycombinator.com/item?id=12345",
+                "https://www.bilibili.com/video/BV12345678",
+                "https://docs.oracle.com/en/java/javase/21/docs/api/",
+                "https://m.weibo.cn/status/123456789"
+        };
+        int sink = 0;
+        for (int w = 0; w < 5_000; w++) {
+            String u = urls[w % urls.length];
+            java.net.URI uri = UserScript.address(u);
+            for (UserScript s : scripts) if (s.matches(uri)) sink++;
+            sink += matcher.matchUncached(u).size() + matcher.match(u).size();
+        }
+        int legOps = 30_000;
+        long t0 = System.nanoTime();
+        for (int w = 0; w < legOps; w++) {
+            java.net.URI uri = UserScript.address(urls[w % urls.length]);
+            for (UserScript s : scripts) if (s.matches(uri)) sink++;
+        }
+        double legacyNs = (System.nanoTime() - t0) / (double) legOps;
+        long t1 = System.nanoTime();
+        for (int w = 0; w < legOps * 2; w++) sink += matcher.matchUncached(urls[w % urls.length]).size();
+        double uncachedNs = (System.nanoTime() - t1) / (double) (legOps * 2);
+        long t2 = System.nanoTime();
+        for (int w = 0; w < legOps * 20; w++) sink += matcher.match(urls[w % urls.length]).size();
+        double hotNs = (System.nanoTime() - t2) / (double) (legOps * 20);
+        System.out.printf(Locale.ROOT,
+                "BENCH_USERSCRIPT_32 legacy_ns=%.1f indexed_ns=%.1f (%.1fx) hot_ns=%.2f (%.1fx) sink=%d%n",
+                legacyNs, uncachedNs, legacyNs / Math.max(0.1, uncachedNs), hotNs, legacyNs / Math.max(0.1, hotNs), sink);
+    }
+
+    private static void benchCommandPaletteIndex() {
+        String[] hosts = {"youtube.com", "github.com", "bilibili.com", "x.com", "reddit.com", "zhihu.com", "weibo.cn", "wikipedia.org",
+                "baidu.com", "google.com", "taobao.com", "jd.com", "v2ex.com", "linux.do", "pixiv.net", "twitch.tv"};
+        String[] topics = {"Rust Compiler", "Kotlin Coroutines", "Linux Kernel", "Shader Pipeline", "React Hooks",
+                "Quantum Physics", "Music Theory", "Coffee Brewing", "Android WebView", "Docker Compose",
+                "SQLite BTree", "Git Internals", "TypeScript Types", "Vulkan Raytracing", "Python Async", "Go Channels"};
+        List<CommandPalette.Item> items = new ArrayList<>(1000);
+        for (int i = 0; i < 1000; i++) {
+            items.add(new CommandPalette.Item(
+                    i < 30 ? CommandPalette.Kind.TAB : (i < 60 ? CommandPalette.Kind.ACTION : CommandPalette.Kind.HISTORY),
+                    topics[i % topics.length] + " Notes #" + i,
+                    "https://www." + hosts[i % hosts.length] + "/post/" + i + "/" + topics[i % topics.length].toLowerCase(Locale.ROOT).replace(' ', '-'),
+                    "p", null, null, i));
+        }
+        CommandPalette.Index idx = CommandPalette.index(items);
+        String[] queries = {"gh", "vulkan", "yt watch", "sqlite btree", "bili", "download"};
+        int sink = 0;
+        for (int w = 0; w < 2_000; w++) {
+            String q = queries[w % queries.length];
+            sink += CommandPalette.rank(items, q, 24).size() + idx.searchUncached(q, 24).size() + idx.search(q, 24).size();
+        }
+        int ops = 10_000;
+        long t0 = System.nanoTime();
+        for (int w = 0; w < ops; w++) sink += CommandPalette.rank(items, queries[w % queries.length], 24).size();
+        double rankUs = (System.nanoTime() - t0) / (ops * 1000.0);
+        long t1 = System.nanoTime();
+        for (int w = 0; w < ops; w++) sink += idx.searchUncached(queries[w % queries.length], 24).size();
+        double idxUs = (System.nanoTime() - t1) / (ops * 1000.0);
+        long t2 = System.nanoTime();
+        for (int w = 0; w < ops * 50; w++) sink += idx.search(queries[w % queries.length], 24).size();
+        double hotNs = (System.nanoTime() - t2) / (double) (ops * 50);
+        System.out.printf(Locale.ROOT,
+                "BENCH_PALETTE_1000 rank_us=%.2f index_us=%.2f hot_ns=%.2f (%.0fx vs rank) sink=%d%n",
+                rankUs, idxUs, hotNs, (rankUs * 1000.0) / Math.max(0.1, hotNs), sink);
     }
 
     private static void benchBrowserLibrarySearch() {

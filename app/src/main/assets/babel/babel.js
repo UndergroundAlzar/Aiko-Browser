@@ -359,8 +359,7 @@
                 if (NAV_TAGS.has(cur.tagName)) {
                     // Skip nav completely; skip short header/footer chrome links
                     if (cur.tagName === 'NAV') return true;
-                    const txt = extractCleanText(el);
-                    if (txt.length < 48) return true;
+                    if (!hasMinCleanText(el, 48)) return true;
                 }
                 const role = cur.getAttribute ? (cur.getAttribute('role') || '').toLowerCase() : '';
                 if (NAV_ROLES.has(role)) return true;
@@ -407,15 +406,59 @@
         return parts.join('').replace(/\s+/g, ' ').trim();
     }
 
+    // Zero-allocation early-exit clean-text length probe (avoids full subtree string joins)
+    function hasMinCleanText(el, minLen) {
+        let count = 0;
+        let inSpace = true;
+        const walk = (node) => {
+            if (!node || count >= minLen) return;
+            const nt = node.nodeType;
+            if (nt === 3) {
+                const s = node.nodeValue;
+                if (!s) return;
+                for (let i = 0; i < s.length; i++) {
+                    const ch = s.charCodeAt(i);
+                    const ws = ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 12 || ch === 160;
+                    if (ws) {
+                        if (!inSpace) {
+                            inSpace = true;
+                            count++;
+                            if (count >= minLen) return;
+                        }
+                    } else {
+                        inSpace = false;
+                        count++;
+                        if (count >= minLen) return;
+                    }
+                }
+                return;
+            }
+            if (nt !== 1) return;
+            if (node.classList && node.classList.contains(TR_CLASS)) return;
+            if (node.hasAttribute && node.hasAttribute(UI_ATTR)) return;
+            const tag = node.tagName;
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'SVG' || tag === 'MATH') return;
+            for (let c = node.firstChild; c; c = c.nextSibling) {
+                walk(c);
+                if (count >= minLen) return;
+            }
+        };
+        walk(el);
+        if (inSpace && count > 0) count--;
+        return count >= minLen;
+    }
+
     function containsTranslatableChildBlock(el) {
         if (!el || !el.children || el.children.length === 0) return false;
-        const queue = Array.from(el.children);
-        while (queue.length > 0) {
-            const child = queue.shift();
+        const queue = [];
+        for (let i = 0; i < el.children.length; i++) queue.push(el.children[i]);
+        let head = 0;
+        while (head < queue.length) {
+            const child = queue[head++];
             if (!child || child.nodeType !== 1) continue;
             if (SKIP_TAGS.has(child.tagName) || child.classList.contains(TR_CLASS)) continue;
             if (BLOCK_TAGS.has(child.tagName)) {
-                if (extractCleanText(child).length >= 2) return true;
+                if (hasMinCleanText(child, 2)) return true;
             }
             if (child.tagName === 'DIV' || child.tagName === 'ARTICLE' || child.tagName === 'SECTION') {
                 if (hasDirectMeaningfulText(child)) return true;
@@ -432,19 +475,36 @@
         for (let c = el.firstChild; c; c = c.nextSibling) {
             if (c.nodeType === 3) {
                 len += (c.nodeValue || '').trim().length;
+                if (len >= 12) return true;
             } else if (c.nodeType === 1 && !BLOCK_TAGS.has(c.tagName) && !CONTAINER_CANDIDATE_TAGS.has(c.tagName) && !SKIP_TAGS.has(c.tagName)) {
+                if (hasMinCleanText(c, 12 - len)) return true;
                 len += extractCleanText(c).length;
+                if (len >= 12) return true;
             }
         }
         return len >= 12;
     }
 
+    function hasProseLetter(str) {
+        if (!str) return false;
+        for (let i = 0; i < str.length; i++) {
+            const cp = str.charCodeAt(i);
+            if ((cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)
+                    || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3040 && cp <= 0x30FF)
+                    || (cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0x00C0 && cp <= 0x024F)
+                    || (cp >= 0x0400 && cp <= 0x04FF)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     function isOnlyCodeOrSkippedChildren(el) {
-        const nonSkipped = [];
+        let foundProse = false;
         const walk = (node) => {
-            if (!node) return;
+            if (!node || foundProse) return;
             if (node.nodeType === 3) {
-                nonSkipped.push(node.nodeValue || '');
+                if (hasProseLetter(node.nodeValue)) foundProse = true;
                 return;
             }
             if (node.nodeType !== 1) return;
@@ -456,21 +516,24 @@
             }
             for (let c = node.firstChild; c; c = c.nextSibling) {
                 walk(c);
+                if (foundProse) return;
             }
         };
         for (let c = el.firstChild; c; c = c.nextSibling) {
             walk(c);
+            if (foundProse) return false;
         }
-        const prose = nonSkipped.join(' ').replace(/\s+/g, ' ').trim();
-        if (!prose) return true;
-        return !/[A-Za-z\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/.test(prose);
+        return true;
     }
 
     function isEligibleBlock(el) {
         if (!el || el.nodeType !== 1) return false;
         if (el.dataset.aikoBabelState === 'done' || el.dataset.aikoBabelState === 'pending') return false;
-        if (isSkippedElement(el)) return false;
-        if (!hasVisibleDimensions(el)) return false;
+        if (el.hidden) return false;
+        const inlineStyle = el.style;
+        if (inlineStyle && (inlineStyle.display === 'none' || inlineStyle.visibility === 'hidden' || inlineStyle.opacity === '0')) {
+            return false;
+        }
 
         const tag = el.tagName;
         const isPrimary = BLOCK_TAGS.has(tag)
@@ -483,12 +546,15 @@
                 return false;
             }
         }
+        if (isSkippedElement(el)) return false;
         if (isOnlyCodeOrSkippedChildren(el)) return false;
         if (containsTranslatableChildBlock(el)) return false;
 
         const text = extractCleanText(el);
         if (text.length < 2 || text.length > 6000) return false;
-        return needsTranslation(text, config.targetLang);
+        if (!needsTranslation(text, config.targetLang)) return false;
+        // Defer expensive getComputedStyle until all cheap JS/DOM filters pass
+        return hasVisibleDimensions(el);
     }
 
     function observeBlock(el) {

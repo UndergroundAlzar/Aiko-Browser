@@ -30,6 +30,7 @@ final class SettingsCenterUi {
         MenuConfig menuConfig();
         StartPageConfig startPageConfig();
         PerfProfiles.Profile activePerfProfile();
+        int defaultDownloadLanes();
         String appVersionName();
         String babelSummary();
         String searchEngineName();
@@ -43,6 +44,7 @@ final class SettingsCenterUi {
         void openThemeStudio();
         void openPerformanceCenter();
         void openPerformanceDiagnostics();
+        void openDownloadConcurrencySettings();
         void openCustomizationSheet();
         void openGestureSettings();
         void openBabelSheet();
@@ -119,6 +121,9 @@ final class SettingsCenterUi {
         addSettingRow(body, act, d, BrowserIcon.Kind.BOLT, AikoTheme.ACCENT_CYAN,
                 "性能引擎", host.activePerfProfile().name + " · " + hzTag + " · ADPF / QUIC / 预加载",
                 () -> { dialog.dismiss(); host.openPerformanceCenter(); });
+        addSettingRow(body, act, d, BrowserIcon.Kind.DOWNLOAD, AikoTheme.ACCENT,
+                "多线程下载并发", "默认 " + host.defaultDownloadLanes() + " 路并行（1–128 路随时可调 · 智能分段）",
+                () -> { dialog.dismiss(); host.openDownloadConcurrencySettings(); });
         addSettingRow(body, act, d, BrowserIcon.Kind.SPEED, AikoTheme.EMERALD,
                 "硬件诊断与引擎状态", "刷新率、HTTP/3 QUIC、Service Worker 与内存详情",
                 () -> { dialog.dismiss(); host.openPerformanceDiagnostics(); });

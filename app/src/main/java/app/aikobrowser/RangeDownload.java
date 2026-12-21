@@ -63,6 +63,14 @@ final class RangeDownload {
         return Math.min(MAX_LANES, Math.max(1, lanes));
     }
 
+    /** Plans the byte-range segment count so every segment is at least 1 MiB and never exceeds requested lanes. */
+    static int planSegmentCount(long totalBytes, int requestedLanes) {
+        int clamped = clampLanes(requestedLanes);
+        if (totalBytes <= MIN_SEGMENT_BYTES) return 1;
+        long maxBySize = totalBytes / MIN_SEGMENT_BYTES;
+        return (int) Math.min(clamped, Math.max(1L, maxBySize));
+    }
+
     RangeDownload(URL url, File part, int requested, String userAgent, String cookie) {
         this(url, part, requested, MAX_LANES, userAgent, cookie, new TransferPacer(), () -> {});
     }
@@ -146,8 +154,8 @@ final class RangeDownload {
         } finally {
             close(probe);
         }
-        int count = (int) Math.min(requested, Math.max(1, total / MIN_SEGMENT_BYTES));
-        int origCount = (int) Math.min(originalRequested, Math.max(1, total / MIN_SEGMENT_BYTES));
+        int count = planSegmentCount(total, requested);
+        int origCount = planSegmentCount(total, originalRequested);
         SavedRanges recovered = readSavedRanges();
         if (recovered != null && recovered.source.equals(sourceId) && recovered.etag.equals(etag)
                 && recovered.total == total
@@ -300,11 +308,18 @@ final class RangeDownload {
 
     private void copy(Segment s, FileChannel channel, boolean ranged) throws IOException {
         long start = s.next;
-        HttpURLConnection connection = open(ranged ? "bytes=" + start + "-" + (s.end - 1) : null,
-                ranged ? etag : null);
+        String rangeHeader = ranged ? "bytes=" + start + "-" + (s.end - 1) : null;
+        String condHeader = ranged ? etag : null;
+        URL targetUrl = (ranged && source != null) ? source : url;
+        HttpURLConnection connection = open(targetUrl, rangeHeader, condHeader);
         s.active = true;
         try {
             int code = connection.getResponseCode();
+            if (ranged && targetUrl != url && (code == 401 || code == 403 || code == 404 || code == 410)) {
+                close(connection);
+                connection = open(url, rangeHeader, condHeader);
+                code = connection.getResponseCode();
+            }
             if (ranged) {
                 if (code == 200 || code == 412 || code == 416) throw new Changed();
                 if (code != 206) {
@@ -406,7 +421,11 @@ final class RangeDownload {
     }
 
     private HttpURLConnection open(String range, String condition) throws IOException {
-        URL current = url;
+        return open(url, range, condition);
+    }
+
+    private HttpURLConnection open(URL initialUrl, String range, String condition) throws IOException {
+        URL current = initialUrl;
         for (int redirects = 0; redirects <= 6; redirects++) {
             pacer.await(control);
             requireHttp(current);
@@ -416,6 +435,7 @@ final class RangeDownload {
             c.setUseCaches(false);
             c.setInstanceFollowRedirects(false);
             c.setRequestProperty("Accept-Encoding", "identity");
+            c.setRequestProperty("Connection", "keep-alive");
             if (userAgent != null && !userAgent.isEmpty()) c.setRequestProperty("User-Agent", userAgent);
             if (cookie != null && !cookie.isEmpty() && sameOrigin(url, current)) c.setRequestProperty("Cookie", cookie);
             if (range != null) c.setRequestProperty("Range", range);

@@ -216,6 +216,7 @@ public final class UserScripts {
     private volatile CountDownLatch preloadLatch;
     private volatile Preloaded preloaded;
     private boolean loaded, registrationFailed, rebindScheduled;
+    private volatile UserScriptMatcher compiledMatcher;
     private String runtime;
     private Boolean isolatedWorlds, earlyScripts, webMessageSupport;
 
@@ -960,16 +961,21 @@ public final class UserScripts {
 
     /** Returns all currently enabled scripts whose @match/@include rules match the given URL. */
     public List<UserScript> matchingForUrl(String url) {
-        URI address = UserScript.address(url);
-        if (address == null) return Collections.emptyList();
         load();
-        ArrayList<UserScript> matched = new ArrayList<>();
-        for (Entry entry : entries) {
-            if (entry.enabled && entry.script.matches(address)) {
-                matched.add(entry.script);
-            }
+        return matcher().match(url);
+    }
+
+    UserScriptMatcher matcher() {
+        UserScriptMatcher snap = compiledMatcher;
+        if (snap != null) return snap;
+        ArrayList<UserScript> active = new ArrayList<>(entries.size());
+        for (int i = 0; i < entries.size(); i++) {
+            Entry entry = entries.get(i);
+            if (entry.enabled) active.add(entry.script);
         }
-        return matched;
+        snap = UserScriptMatcher.compile(active);
+        compiledMatcher = snap;
+        return snap;
     }
 
     private void postError(Consumer<String> onError, String message) {
@@ -1067,6 +1073,7 @@ public final class UserScripts {
         loaded = true;
         entries.clear();
         entries.addAll(snap.entries);
+        compiledMatcher = null;
         if (runtime == null && snap.runtime != null) runtime = snap.runtime;
         for (Map.Entry<String, JSONObject> item : snap.values.entrySet()) {
             values.putIfAbsent(item.getKey(), item.getValue());
@@ -2155,9 +2162,11 @@ public final class UserScripts {
         }
         loaded = true;
         entries.addAll(parseList(listPrefs().getString("list", "[]")));
+        compiledMatcher = null;
     }
 
     private void saveList() {
+        compiledMatcher = null;
         JSONArray list = new JSONArray();
         for (Entry entry : entries) {
             try {
